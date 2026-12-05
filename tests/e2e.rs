@@ -2241,6 +2241,7 @@ async fn test_settings_new_fields_roundtrip() {
         &serde_json::json!({
             "server_name": "My Server",
             "registration_policy": "invite_only",
+            "allow_user_space_creation": false,
             "max_spaces": 100,
             "max_members_per_space": 500,
             "motd": "Welcome to the server!",
@@ -2252,6 +2253,7 @@ async fn test_settings_new_fields_roundtrip() {
     let body = parse_body(response).await;
     assert_eq!(body["data"]["server_name"], "My Server");
     assert_eq!(body["data"]["registration_policy"], "invite_only");
+    assert_eq!(body["data"]["allow_user_space_creation"], false);
     assert_eq!(body["data"]["max_spaces"], 100);
     assert_eq!(body["data"]["max_members_per_space"], 500);
     assert_eq!(body["data"]["motd"], "Welcome to the server!");
@@ -2264,6 +2266,7 @@ async fn test_settings_new_fields_roundtrip() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = parse_body(response).await;
     assert_eq!(body["data"]["server_name"], "My Server");
+    assert_eq!(body["data"]["allow_user_space_creation"], false);
     assert_eq!(body["data"]["motd"], "Welcome to the server!");
 
     // Public settings endpoint returns subset
@@ -2273,6 +2276,7 @@ async fn test_settings_new_fields_roundtrip() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = parse_body(response).await;
     assert_eq!(body["data"]["server_name"], "My Server");
+    assert_eq!(body["data"]["allow_user_space_creation"], false);
     assert_eq!(body["data"]["motd"], "Welcome to the server!");
     // Public endpoint should NOT include admin-only fields
     assert!(body["data"]["max_spaces"].is_null());
@@ -2538,4 +2542,96 @@ async fn test_admin_list_spaces_with_search() {
     let spaces = body["data"].as_array().unwrap();
     assert_eq!(spaces.len(), 1);
     assert_eq!(spaces[0]["name"], "Alpha Space");
+}
+
+#[tokio::test]
+async fn test_allow_user_space_creation_policy() {
+    let server = TestServer::new().await;
+    let admin = server.create_admin_with_token("admin").await;
+    let member = server.create_user_with_token("member").await;
+    let admin_auth = admin.auth_header();
+    let member_auth = member.auth_header();
+
+    // Default: public settings advertise allow_user_space_creation = true
+    let app = server.router();
+    let req = authenticated_request(Method::GET, "/api/v1/settings", &member_auth);
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = parse_body(response).await;
+    assert_eq!(body["data"]["allow_user_space_creation"], true);
+
+    // Regular user can create a space when enabled
+    let app = server.router();
+    let req = authenticated_json_request(
+        Method::POST,
+        "/api/v1/spaces",
+        &member_auth,
+        &serde_json::json!({ "name": "Member Space" }),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Admin disables user space creation
+    let app = server.router();
+    let req = authenticated_json_request(
+        Method::PATCH,
+        "/api/v1/admin/settings",
+        &admin_auth,
+        &serde_json::json!({ "allow_user_space_creation": false }),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = parse_body(response).await;
+    assert_eq!(body["data"]["allow_user_space_creation"], false);
+
+    // Public settings immediately reflect the restriction
+    let app = server.router();
+    let req = authenticated_request(Method::GET, "/api/v1/settings", &member_auth);
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = parse_body(response).await;
+    assert_eq!(body["data"]["allow_user_space_creation"], false);
+
+    // Regular user is blocked with 403
+    let app = server.router();
+    let req = authenticated_json_request(
+        Method::POST,
+        "/api/v1/spaces",
+        &member_auth,
+        &serde_json::json!({ "name": "Blocked Space" }),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Server admin can still create spaces
+    let app = server.router();
+    let req = authenticated_json_request(
+        Method::POST,
+        "/api/v1/spaces",
+        &admin_auth,
+        &serde_json::json!({ "name": "Admin Space" }),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Re-enabling lets regular users create spaces again
+    let app = server.router();
+    let req = authenticated_json_request(
+        Method::PATCH,
+        "/api/v1/admin/settings",
+        &admin_auth,
+        &serde_json::json!({ "allow_user_space_creation": true }),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let app = server.router();
+    let req = authenticated_json_request(
+        Method::POST,
+        "/api/v1/spaces",
+        &member_auth,
+        &serde_json::json!({ "name": "Allowed Again" }),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }
