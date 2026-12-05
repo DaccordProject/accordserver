@@ -55,6 +55,11 @@ pub async fn create_space(
     if auth.is_guest {
         return Err(AppError::Forbidden("guests cannot create spaces".into()));
     }
+    if !state.settings.load().allow_user_space_creation && !auth.is_admin {
+        return Err(AppError::Forbidden(
+            "only server administrators can create spaces".into(),
+        ));
+    }
     // Input validation
     let name = input.name.trim();
     if name.is_empty() || name.len() > 100 {

@@ -37,6 +37,7 @@ pub async fn get_public_settings(
             "upload_bytes_per_minute": settings.upload_bytes_per_minute,
             "server_name": settings.server_name,
             "registration_policy": settings.registration_policy,
+            "allow_user_space_creation": settings.allow_user_space_creation,
             "motd": settings.motd,
             "tos_enabled": settings.tos_enabled,
             "tos_text": settings.tos_text,
