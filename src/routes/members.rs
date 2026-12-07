@@ -9,7 +9,7 @@ use crate::error::AppError;
 use crate::gateway::events::GatewayBroadcast;
 use crate::middleware::auth::AuthUser;
 use crate::middleware::permissions::{
-    require_hierarchy, require_membership, require_permission, require_role_hierarchy,
+    is_timed_out, require_hierarchy, require_membership, require_permission, require_role_hierarchy,
 };
 use crate::models::member::{MemberRow, UpdateMember};
 use crate::models::user::PublicUser;
@@ -175,12 +175,15 @@ pub async fn update_member(
         }
     }
 
-    // Mute/deafen require their respective permissions
+    // Mute/deafen require their respective permissions plus role hierarchy
+    // so a moderator cannot mute or deafen someone of equal or higher rank.
     if input.mute.is_some() {
         require_permission(&state.db, &space_id, &auth, "mute_members").await?;
+        require_hierarchy(&state.db, &space_id, &auth, &user_id).await?;
     }
     if input.deaf.is_some() {
         require_permission(&state.db, &space_id, &auth, "deafen_members").await?;
+        require_hierarchy(&state.db, &space_id, &auth, &user_id).await?;
     }
 
     // Setting or clearing a moderation timeout requires moderate_members plus
@@ -203,6 +206,25 @@ pub async fn update_member(
                     .format("%Y-%m-%dT%H:%M:%S+00:00")
                     .to_string(),
             ));
+        }
+    }
+
+    // Moving a member to another voice channel, or disconnecting them,
+    // requires move_members plus role hierarchy. Validate move preconditions
+    // before mutating the DB so a refused move leaves the update unapplied.
+    if let Some(target) = &input.channel_id {
+        require_permission(&state.db, &space_id, &auth, "move_members").await?;
+        require_hierarchy(&state.db, &space_id, &auth, &user_id).await?;
+        if let Some(channel_id) = target {
+            if let Some(Some(ref ts)) = input.communication_disabled_until {
+                if is_timed_out(Some(ts)) {
+                    return Err(AppError::Forbidden(
+                        "target user is timed out in this space".into(),
+                    ));
+                }
+            }
+            crate::voice::moderation::validate_move(&state, &space_id, &auth, &user_id, channel_id)
+                .await?;
         }
     }
 
@@ -249,12 +271,34 @@ pub async fn update_member(
             "data": member_json
         });
         let _ = dispatcher.send(GatewayBroadcast {
-            space_id: Some(space_id),
+            space_id: Some(space_id.clone()),
             target_user_ids: None,
             event,
             intent: "members".to_string(),
             required_permission: None,
         });
+    }
+
+    // Apply voice moderation changes after DB persistence so moves carry the
+    // freshly saved mute/deaf policy into the new room's LiveKit token.
+    match &input.channel_id {
+        Some(None) => {
+            crate::security::revoke_space_voice_access(&state, &space_id, Some(&user_id)).await;
+        }
+        Some(Some(channel_id)) => {
+            let moved = crate::voice::moderation::move_member(
+                &state, &space_id, &auth, &user_id, channel_id,
+            )
+            .await?;
+            if !moved && (input.mute.is_some() || input.deaf.is_some()) {
+                crate::voice::moderation::refresh_member(&state, &space_id, &user_id).await;
+            }
+        }
+        None => {
+            if input.mute.is_some() || input.deaf.is_some() {
+                crate::voice::moderation::refresh_member(&state, &space_id, &user_id).await;
+            }
+        }
     }
 
     Ok(Json(serde_json::json!({ "data": member_json })))
@@ -463,6 +507,7 @@ pub async fn update_own_member(
         deaf: None,
         // Members can never set their own timeout.
         communication_disabled_until: None,
+        channel_id: None,
     };
     let row = db::members::update_member(&state.db, &space_id, &auth.user_id, &limited).await?;
     let role_ids = db::members::get_member_role_ids(&state.db, &space_id, &auth.user_id).await?;
