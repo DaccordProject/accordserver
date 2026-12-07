@@ -75,6 +75,8 @@ impl TestServer {
                 "reactions",
                 "pinned_messages",
                 "attachments",
+                "webhook_messages",
+                "webhooks",
                 "messages",
                 "permission_overwrites",
                 "channel_mutes",

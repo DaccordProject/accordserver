@@ -353,6 +353,23 @@ const TABLES: &[TableDef] = &[
             "created_at",
         ],
     },
+    TableDef {
+        name: "webhooks",
+        columns: &[
+            "id",
+            "space_id",
+            "channel_id",
+            "user_id",
+            "creator_id",
+            "name",
+            "token",
+            "created_at",
+        ],
+    },
+    TableDef {
+        name: "webhook_messages",
+        columns: &["message_id", "webhook_id", "username"],
+    },
 ];
 
 struct TableDef {
