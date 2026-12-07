@@ -72,6 +72,7 @@ impl TestServer {
                 "voice_evictions",
                 "attachment_deletions",
                 "read_states",
+                "super_reactions",
                 "reactions",
                 "pinned_messages",
                 "attachments",
