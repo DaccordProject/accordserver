@@ -87,6 +87,8 @@ impl TestServer {
                 "emoji_roles",
                 "emojis",
                 "soundboard_sounds",
+                "scheduled_event_users",
+                "scheduled_events",
                 "bot_tokens",
                 "applications",
                 "user_tokens",
