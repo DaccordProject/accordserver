@@ -36,6 +36,7 @@ mod test_seed;
 mod users;
 pub(crate) mod voice;
 mod webhooks;
+mod welcome_screen;
 
 use axum::middleware as axum_mw;
 use axum::routing::{delete, get, patch, post, put};
@@ -257,6 +258,10 @@ fn api_routes(state: &AppState) -> Router<AppState> {
             get(spaces::list_channels)
                 .post(spaces::create_channel)
                 .patch(spaces::reorder_channels),
+        )
+        .route(
+            "/spaces/{space_id}/welcome-screen",
+            get(welcome_screen::get_welcome_screen).patch(welcome_screen::update_welcome_screen),
         )
         // Members
         .route("/spaces/{space_id}/members", get(members::list_members))

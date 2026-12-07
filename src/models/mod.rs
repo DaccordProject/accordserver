@@ -19,6 +19,7 @@ pub mod space;
 pub mod user;
 pub mod voice;
 pub mod webhook;
+pub mod welcome_screen;
 
 use serde::Serialize;
 

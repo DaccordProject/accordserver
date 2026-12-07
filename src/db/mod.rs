@@ -25,6 +25,7 @@ pub mod soundboard;
 pub mod spaces;
 pub mod users;
 pub mod webhooks;
+pub mod welcome_screens;
 
 use std::str::FromStr;
 use std::sync::OnceLock;

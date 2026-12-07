@@ -29,7 +29,9 @@ pub fn intent_for_event(event_type: &str) -> Option<&'static str> {
             Some("messages")
         }
         "member.join" | "member.leave" | "member.update" | "member.chunk" => Some("members"),
-        "space.create" | "space.update" | "space.delete" => Some("spaces"),
+        "space.create" | "space.update" | "space.delete" | "welcome_screen.update" => {
+            Some("spaces")
+        }
         "channel.create"
         | "channel.update"
         | "channel.delete"
