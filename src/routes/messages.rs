@@ -723,6 +723,16 @@ pub async fn update_message(
     // Load existing attachments for the response
     let attachments = db::attachments::get_attachments_for_message(&state.db, &message_id).await?;
     let mut json = message_row_to_json_with_attachments(&msg, &attachments, None);
+    if let Some(c) = db::interactions::get_components(&state.db, &message_id).await? {
+        json["components"] = c;
+    }
+    if let Some(i) =
+        db::interactions::interactions_for_messages(&state.db, std::slice::from_ref(&message_id))
+            .await?
+            .remove(&message_id)
+    {
+        json["interaction"] = i;
+    }
     // Keep a poll on the edited message, so clients don't drop it.
     let broadcast_polls =
         db::polls::polls_for_messages(&state.db, std::slice::from_ref(&message_id), None).await?;
@@ -1217,6 +1227,8 @@ pub async fn messages_to_json(
         db::messages::get_reactions_for_messages(pool, &ids, current_user_id).await?;
     let attachments_map = db::attachments::get_attachments_for_messages(pool, &ids).await?;
     let reply_counts = db::messages::get_thread_reply_counts(pool, &ids).await?;
+    let components = db::interactions::components_for_messages(pool, &ids).await?;
+    let interactions = db::interactions::interactions_for_messages(pool, &ids).await?;
     let webhook_names = db::webhooks::usernames_for_messages(pool, &ids).await?;
     let polls = db::polls::polls_for_messages(pool, &ids, current_user_id).await?;
     Ok(rows
@@ -1228,6 +1240,13 @@ pub async fn messages_to_json(
                 .unwrap_or(&[]);
             let count = reply_counts.get(&row.id).copied();
             let mut json = message_row_to_json_full(row, atts, reactions_map.get(&row.id), count);
+            // A bot's buttons and menus, and the command it answers.
+            if let Some(c) = components.get(&row.id) {
+                json["components"] = c.clone();
+            }
+            if let Some(i) = interactions.get(&row.id) {
+                json["interaction"] = i.clone();
+            }
             // A webhook call may post under its own display name.
             if let Some(name) = webhook_names.get(&row.id) {
                 json["webhook_author"] = serde_json::json!({ "name": name });

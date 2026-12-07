@@ -601,14 +601,55 @@ fn api_routes(state: &AppState) -> Router<AppState> {
             "/applications/@me/reset-token",
             post(applications::reset_token),
         )
-        // Interactions (stubs)
+        // Slash commands and message components
         .route(
             "/applications/{app_id}/commands",
-            get(interactions::list_global_commands).post(interactions::create_global_command),
+            get(interactions::list_global_commands)
+                .post(interactions::create_global_command)
+                .put(interactions::replace_global_commands)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    interactions::MAX_COMMANDS_BODY_BYTES,
+                )),
+        )
+        .route(
+            "/applications/{app_id}/commands/{command_id}",
+            delete(interactions::delete_global_command),
+        )
+        .route(
+            "/spaces/{space_id}/commands",
+            get(interactions::list_space_commands),
+        )
+        .route(
+            "/interactions",
+            post(interactions::create_interaction).layer(axum::extract::DefaultBodyLimit::max(
+                interactions::MAX_INTERACTION_BODY_BYTES,
+            )),
         )
         .route(
             "/interactions/{interaction_id}/{token}/callback",
-            post(interactions::interaction_callback),
+            post(interactions::interaction_callback).layer(axum::extract::DefaultBodyLimit::max(
+                interactions::MAX_INTERACTION_BODY_BYTES,
+            )),
+        )
+        .route(
+            "/interactions/{interaction_id}/{token}/original",
+            patch(interactions::edit_original)
+                .delete(interactions::delete_original)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    interactions::MAX_INTERACTION_BODY_BYTES,
+                )),
+        )
+        .route(
+            "/interactions/{interaction_id}/{token}/followup",
+            post(interactions::create_followup).layer(axum::extract::DefaultBodyLimit::max(
+                interactions::MAX_INTERACTION_BODY_BYTES,
+            )),
+        )
+        .route(
+            "/channels/{channel_id}/messages/{message_id}/components",
+            put(interactions::set_message_components).layer(axum::extract::DefaultBodyLimit::max(
+                interactions::MAX_INTERACTION_BODY_BYTES,
+            )),
         )
         // Attachment moderation: authenticated and rate-limited with the API.
         .route("/automod/health", get(crate::automod::routes::health))

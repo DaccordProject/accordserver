@@ -70,7 +70,7 @@ pub fn intent_for_event(event_type: &str) -> Option<&'static str> {
         // regardless of which intents it asked for. Private notes are strictly
         // scoped to the authoring user's own sessions.
         "user.update" | "user.profile_update" | "user.note_update" => None, // always delivered
-        "interaction.create" => None,                                       // always delivered
+        "interaction.create" | "interaction.success" | "application_commands.update" => None,
         _ => None,
     }
 }
