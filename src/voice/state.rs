@@ -15,10 +15,18 @@ pub fn join_voice_channel(
     self_video: bool,
     self_stream: bool,
 ) -> (VoiceState, Option<String>) {
-    let previous_channel = state
+    let previous = state
         .voice_states
         .get(user_id)
-        .and_then(|vs| vs.channel_id.clone());
+        .map(|vs| (vs.channel_id.clone(), vs.session_id.clone()));
+    if let Some((_, ref prev_session)) = previous {
+        state.security.voice_media.remove(prev_session);
+        state.security.stage_speakers.remove(prev_session);
+    }
+    // Every fresh join, rejoin, or channel move starts in the audience on a
+    // stage — even when a gateway session reuses its own `session_id`.
+    state.security.stage_speakers.remove(session_id);
+    let previous_channel = previous.and_then(|(ch, _)| ch);
 
     let voice_state = VoiceState {
         user_id: user_id.to_string(),
@@ -32,6 +40,7 @@ pub fn join_voice_channel(
         self_stream,
         self_video,
         suppress: false,
+        request_to_speak_timestamp: None,
     };
 
     state
@@ -62,7 +71,12 @@ pub fn update_voice_state(
 
 /// Leave voice. Returns the old VoiceState if the user was in voice.
 pub fn leave_voice_channel(state: &AppState, user_id: &str) -> Option<VoiceState> {
-    state.voice_states.remove(user_id).map(|(_, vs)| vs)
+    let removed = state.voice_states.remove(user_id).map(|(_, vs)| vs);
+    if let Some(ref vs) = removed {
+        state.security.voice_media.remove(&vs.session_id);
+        state.security.stage_speakers.remove(&vs.session_id);
+    }
+    removed
 }
 
 /// Get all voice states for a given channel.
