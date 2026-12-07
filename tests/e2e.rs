@@ -2635,3 +2635,428 @@ async fn test_allow_user_space_creation_policy() {
     let response = app.oneshot(req).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+// =========================================================================
+// Read states / mark unread
+// =========================================================================
+
+async fn read_position(server: &TestServer, user_id: &str, channel_id: &str) -> Option<String> {
+    sqlx::query_scalar(&accordserver::db::q(
+        "SELECT last_read_message_id FROM read_states WHERE user_id = ? AND channel_id = ?",
+    ))
+    .bind(user_id)
+    .bind(channel_id)
+    .fetch_optional(server.pool())
+    .await
+    .unwrap()
+    .flatten()
+}
+
+async fn read_mention_count(server: &TestServer, user_id: &str, channel_id: &str) -> Option<i64> {
+    sqlx::query_scalar(&accordserver::db::q(
+        "SELECT mention_count FROM read_states WHERE user_id = ? AND channel_id = ?",
+    ))
+    .bind(user_id)
+    .bind(channel_id)
+    .fetch_optional(server.pool())
+    .await
+    .unwrap()
+}
+
+async fn ack_channel_req(
+    server: &TestServer,
+    auth: &str,
+    channel_id: &str,
+    body: serde_json::Value,
+) -> StatusCode {
+    let req = authenticated_json_request(
+        Method::POST,
+        &format!("/api/v1/channels/{channel_id}/ack"),
+        auth,
+        &body,
+    );
+    server.router().oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn test_ack_only_moves_forward_but_manual_marks_unread() {
+    let server = TestServer::new().await;
+    let user = server.create_user_with_token("reader").await;
+    let space_id = server.create_space(&user.user.id, "Space").await;
+    let channel_id = server.create_channel(&space_id, "general").await;
+    let auth = user.auth_header();
+
+    // Post two real messages so channel.last_message_id and unread listings work end-to-end.
+    let res1 = server
+        .router()
+        .oneshot(authenticated_json_request(
+            Method::POST,
+            &format!("/api/v1/channels/{channel_id}/messages"),
+            &auth,
+            &serde_json::json!({ "content": "first" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res1.status(), StatusCode::OK);
+    let m1 = parse_body(res1).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let res2 = server
+        .router()
+        .oneshot(authenticated_json_request(
+            Method::POST,
+            &format!("/api/v1/channels/{channel_id}/messages"),
+            &auth,
+            &serde_json::json!({ "content": "second" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    let m2 = parse_body(res2).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut rx = server
+        .state
+        .gateway_tx
+        .read()
+        .await
+        .as_ref()
+        .unwrap()
+        .subscribe();
+
+    // Omitting `manual` defaults to false and moves forward to m2.
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &auth,
+            &channel_id,
+            serde_json::json!({ "message_id": m2 }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    let ev = rx.try_recv().unwrap();
+    assert_eq!(ev.event["type"], "read_state.update");
+    assert_eq!(ev.event["data"]["channel_id"], channel_id);
+    assert_eq!(ev.event["data"]["last_read_message_id"], m2);
+    assert_eq!(ev.event["data"]["mention_count"], 0);
+    assert_eq!(ev.event["data"]["manual"], false);
+    assert_eq!(ev.target_user_ids, Some(vec![user.user.id.clone()]));
+    assert_eq!(
+        read_position(&server, &user.user.id, &channel_id)
+            .await
+            .as_deref(),
+        Some(m2.as_str())
+    );
+
+    // A plain ack (omitted, false, or null) never moves the read position backwards.
+    for body in [
+        serde_json::json!({ "message_id": m1 }),
+        serde_json::json!({ "message_id": m1, "manual": false }),
+        serde_json::json!({ "message_id": m1, "manual": null }),
+    ] {
+        assert_eq!(
+            ack_channel_req(&server, &auth, &channel_id, body).await,
+            StatusCode::OK
+        );
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.event["data"]["manual"], false);
+        assert_eq!(
+            read_position(&server, &user.user.id, &channel_id)
+                .await
+                .as_deref(),
+            Some(m2.as_str())
+        );
+    }
+
+    // Increment mention_count to verify manual=true clears mention_count too.
+    accordserver::db::read_states::increment_mention_count(
+        server.pool(),
+        &user.user.id,
+        &channel_id,
+        server.state.db_is_postgres,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_mention_count(&server, &user.user.id, &channel_id).await,
+        Some(1)
+    );
+
+    // "Mark unread" sets the read position backwards to m1 and broadcasts manual=true.
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &auth,
+            &channel_id,
+            serde_json::json!({ "message_id": m1, "manual": true }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    let ev = rx.try_recv().unwrap();
+    assert_eq!(ev.event["type"], "read_state.update");
+    assert_eq!(ev.event["data"]["last_read_message_id"], m1);
+    assert_eq!(ev.event["data"]["mention_count"], 0);
+    assert_eq!(ev.event["data"]["manual"], true);
+    assert_eq!(
+        read_position(&server, &user.user.id, &channel_id)
+            .await
+            .as_deref(),
+        Some(m1.as_str())
+    );
+    assert_eq!(
+        read_mention_count(&server, &user.user.id, &channel_id).await,
+        Some(0)
+    );
+
+    // Unread endpoint now surfaces the channel again.
+    let unread_res = server
+        .router()
+        .oneshot(authenticated_request(
+            Method::GET,
+            "/api/v1/users/@me/read-states",
+            &auth,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unread_res.status(), StatusCode::OK);
+    let unread_body = parse_body(unread_res).await;
+    let unreads = unread_body["data"].as_array().unwrap();
+    assert_eq!(unreads.len(), 1);
+    assert_eq!(unreads[0]["channel_id"], channel_id);
+    assert_eq!(unreads[0]["last_read_message_id"], m1);
+    assert_eq!(unreads[0]["last_message_id"], m2);
+
+    // Rewinding to "0" marks the whole channel unread.
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &auth,
+            &channel_id,
+            serde_json::json!({ "message_id": "0", "manual": true }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    let _ = rx.try_recv().unwrap();
+    assert_eq!(
+        read_position(&server, &user.user.id, &channel_id)
+            .await
+            .as_deref(),
+        Some("0")
+    );
+
+    // Reading again afterwards moves forward as usual and clears unread.
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &auth,
+            &channel_id,
+            serde_json::json!({ "message_id": m2 }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        read_position(&server, &user.user.id, &channel_id)
+            .await
+            .as_deref(),
+        Some(m2.as_str())
+    );
+    let unread_res = server
+        .router()
+        .oneshot(authenticated_request(
+            Method::GET,
+            "/api/v1/users/@me/read-states",
+            &auth,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        parse_body(unread_res).await["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Empty / whitespace message_id is rejected.
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &auth,
+            &channel_id,
+            serde_json::json!({ "message_id": "", "manual": true }),
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &auth,
+            &channel_id,
+            serde_json::json!({ "message_id": "   ", "manual": true }),
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn test_mark_unread_requires_channel_membership_and_permissions() {
+    let server = TestServer::new().await;
+    let owner = server.create_user_with_token("owner2").await;
+    let member = server.create_user_with_token("member2").await;
+    let outsider = server.create_user_with_token("outsider").await;
+    let space_id = server.create_space(&owner.user.id, "Private").await;
+    server.add_member(&space_id, &member.user.id).await;
+    let channel_id = server.create_channel(&space_id, "general").await;
+
+    // Non-member cannot ack or mark unread.
+    let status = ack_channel_req(
+        &server,
+        &outsider.auth_header(),
+        &channel_id,
+        serde_json::json!({ "message_id": "1", "manual": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_position(&server, &outsider.user.id, &channel_id).await,
+        None
+    );
+
+    // Space member whose view_channel is denied via channel overwrite cannot ack.
+    let ow_res = server
+        .router()
+        .oneshot(authenticated_json_request(
+            Method::PUT,
+            &format!(
+                "/api/v1/channels/{channel_id}/permissions/{}",
+                member.user.id
+            ),
+            &owner.auth_header(),
+            &serde_json::json!({
+                "type": "member",
+                "allow": [],
+                "deny": ["view_channel"]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ow_res.status(), StatusCode::OK);
+
+    let status = ack_channel_req(
+        &server,
+        &member.auth_header(),
+        &channel_id,
+        serde_json::json!({ "message_id": "1", "manual": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_position(&server, &member.user.id, &channel_id).await,
+        None
+    );
+
+    // Guest tokens cannot update read states (even on a guest-enabled space or missing channel).
+    let guest_space_res = server
+        .router()
+        .oneshot(authenticated_json_request(
+            Method::PATCH,
+            &format!("/api/v1/spaces/{space_id}"),
+            &owner.auth_header(),
+            &serde_json::json!({ "allow_guest_access": true }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(guest_space_res.status(), StatusCode::OK);
+
+    let guest_token = accordserver::middleware::auth::generate_token();
+    sqlx::query(&accordserver::db::q(
+        "INSERT INTO guest_tokens (token_hash, space_id, expires_at) VALUES (?, ?, ?)",
+    ))
+    .bind(accordserver::middleware::auth::create_token_hash(
+        &guest_token,
+    ))
+    .bind(&space_id)
+    .bind(
+        (chrono::Utc::now() + chrono::Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string(),
+    )
+    .execute(server.pool())
+    .await
+    .unwrap();
+    let guest_auth = format!("Bearer {guest_token}");
+
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &guest_auth,
+            &channel_id,
+            serde_json::json!({ "message_id": "1", "manual": true }),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &guest_auth,
+            "nonexistent-channel",
+            serde_json::json!({ "message_id": "1", "manual": true }),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // DM channel: participant can mark unread, non-participant is forbidden.
+    let dm_id = server.create_dm(&owner.user.id, &member.user.id).await;
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &member.auth_header(),
+            &dm_id,
+            serde_json::json!({ "message_id": "200" }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &member.auth_header(),
+            &dm_id,
+            serde_json::json!({ "message_id": "100", "manual": true }),
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        read_position(&server, &member.user.id, &dm_id)
+            .await
+            .as_deref(),
+        Some("100")
+    );
+    assert_eq!(
+        ack_channel_req(
+            &server,
+            &outsider.auth_header(),
+            &dm_id,
+            serde_json::json!({ "message_id": "100", "manual": true }),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        read_position(&server, &outsider.user.id, &dm_id).await,
+        None
+    );
+}
