@@ -95,6 +95,8 @@ impl TestServer {
                 "invites",
                 "emoji_roles",
                 "emojis",
+                "message_stickers",
+                "stickers",
                 "soundboard_sounds",
                 "scheduled_event_users",
                 "scheduled_events",

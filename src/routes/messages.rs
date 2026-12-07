@@ -720,9 +720,15 @@ pub async fn update_message(
     let msg =
         db::messages::update_message(&state.db, &message_id, &input, state.db_is_postgres).await?;
 
-    // Load existing attachments for the response
+    // Load existing attachments and stickers for the response
     let attachments = db::attachments::get_attachments_for_message(&state.db, &message_id).await?;
     let mut json = message_row_to_json_with_attachments(&msg, &attachments, None);
+    if let Some(s) = db::stickers::for_messages(&state.db, std::slice::from_ref(&msg.id))
+        .await?
+        .remove(&msg.id)
+    {
+        json["stickers"] = s;
+    }
     if let Some(c) = db::interactions::get_components(&state.db, &message_id).await? {
         json["components"] = c;
     }
@@ -1227,6 +1233,7 @@ pub async fn messages_to_json(
         db::messages::get_reactions_for_messages(pool, &ids, current_user_id).await?;
     let attachments_map = db::attachments::get_attachments_for_messages(pool, &ids).await?;
     let reply_counts = db::messages::get_thread_reply_counts(pool, &ids).await?;
+    let stickers = db::stickers::for_messages(pool, &ids).await?;
     let components = db::interactions::components_for_messages(pool, &ids).await?;
     let interactions = db::interactions::interactions_for_messages(pool, &ids).await?;
     let webhook_names = db::webhooks::usernames_for_messages(pool, &ids).await?;
@@ -1240,6 +1247,9 @@ pub async fn messages_to_json(
                 .unwrap_or(&[]);
             let count = reply_counts.get(&row.id).copied();
             let mut json = message_row_to_json_full(row, atts, reactions_map.get(&row.id), count);
+            if let Some(s) = stickers.get(&row.id) {
+                json["stickers"] = s.clone();
+            }
             // A bot's buttons and menus, and the command it answers.
             if let Some(c) = components.get(&row.id) {
                 json["components"] = c.clone();
@@ -1272,6 +1282,7 @@ pub async fn messages_to_forum_json(
     let attachments_map = db::attachments::get_attachments_for_messages(pool, &ids).await?;
     let reply_counts = db::messages::get_thread_reply_counts(pool, &ids).await?;
     let last_reply_timestamps = db::messages::get_last_reply_timestamps(pool, &ids).await?;
+    let stickers = db::stickers::for_messages(pool, &ids).await?;
     let polls = db::polls::polls_for_messages(pool, &ids, current_user_id).await?;
     Ok(rows
         .iter()
@@ -1284,6 +1295,9 @@ pub async fn messages_to_forum_json(
             let mut json = message_row_to_json_full(row, atts, reactions_map.get(&row.id), count);
             if let Some(ts) = last_reply_timestamps.get(&row.id) {
                 json["last_reply_at"] = serde_json::Value::String(ts.clone());
+            }
+            if let Some(s) = stickers.get(&row.id) {
+                json["stickers"] = s.clone();
             }
             if let Some(poll) = polls.get(&row.id) {
                 json["poll"] = poll.clone();

@@ -53,7 +53,8 @@ pub fn intent_for_event(event_type: &str) -> Option<&'static str> {
         "automod.upload_status" => Some("messages"),
         "invite.create" | "invite.delete" => Some("spaces"),
         "webhooks.update" => Some("spaces"),
-        "emoji.create" | "emoji.update" | "emoji.delete" => Some("emojis"),
+        "emoji.create" | "emoji.update" | "emoji.delete" | "sticker.create" | "sticker.update"
+        | "sticker.delete" => Some("emojis"),
         "soundboard.create" | "soundboard.update" | "soundboard.delete" | "soundboard.play" => {
             Some("soundboard")
         }
