@@ -15,14 +15,18 @@ pub mod members;
 pub mod messages;
 pub mod mutes;
 pub mod permission_overwrites;
+pub mod polls;
+pub mod profiles;
 pub mod read_states;
 pub mod relationships;
 pub mod reports;
 pub mod roles;
+pub mod scheduled_events;
 pub mod settings;
 pub mod soundboard;
 pub mod spaces;
 pub mod users;
+pub mod webhooks;
 
 use std::str::FromStr;
 use std::sync::OnceLock;

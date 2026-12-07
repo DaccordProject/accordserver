@@ -55,6 +55,11 @@ pub struct SecurityState {
     pub tracker_lock: Mutex<()>,
     pub upload_limits: dashmap::DashMap<String, crate::middleware::rate_limit::UploadBucket>,
     voice_cleanup: tokio::sync::Mutex<()>,
+    /// The voice-moderation policy LiveKit currently enforces, per voice
+    /// session id.
+    pub voice_media: dashmap::DashMap<String, crate::voice::moderation::MediaPolicy>,
+    /// Voice sessions brought up to speak on a stage.
+    pub stage_speakers: dashmap::DashSet<String>,
 }
 
 impl Default for SecurityState {
@@ -66,6 +71,8 @@ impl Default for SecurityState {
             tracker_lock: Mutex::new(()),
             upload_limits: dashmap::DashMap::new(),
             voice_cleanup: tokio::sync::Mutex::new(()),
+            voice_media: dashmap::DashMap::new(),
+            stage_speakers: dashmap::DashSet::new(),
         }
     }
 }
@@ -161,8 +168,12 @@ async fn drop_voice_session(state: &AppState, old: &VoiceState) {
         })
         .is_some()
     {
+        state.security.voice_media.remove(&old.session_id);
+        state.security.stage_speakers.remove(&old.session_id);
         let mut left = old.clone();
         left.channel_id = None;
+        left.suppress = false;
+        left.request_to_speak_timestamp = None;
         crate::routes::voice::broadcast_voice_state_update(
             state,
             channel,
@@ -262,10 +273,12 @@ pub async fn reconcile_voice_access(state: &AppState) {
             _ => false,
         };
         if allowed {
+            crate::voice::moderation::sync_session(state, &old).await;
             continue;
         }
         drop_voice_session(state, &old).await;
     }
+    crate::voice::moderation::prune(state);
 }
 
 /// Persist eviction before contacting LiveKit so failures survive disconnects and restarts.

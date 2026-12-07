@@ -18,11 +18,14 @@ mod landing;
 pub mod members;
 pub mod messages;
 mod mutes;
+mod polls;
+mod profiles;
 mod reactions;
 mod read_states;
 mod relationships;
 pub mod reports;
 pub mod roles;
+pub mod scheduled_events;
 pub mod seo;
 mod settings;
 mod soundboard;
@@ -32,6 +35,7 @@ pub mod system_messages;
 mod test_seed;
 mod users;
 pub(crate) mod voice;
+mod webhooks;
 
 use axum::middleware as axum_mw;
 use axum::routing::{delete, get, patch, post, put};
@@ -213,6 +217,14 @@ fn api_routes(state: &AppState) -> Router<AppState> {
             get(users::export_current_user_data),
         )
         .route("/users/@me/spaces", get(users::get_current_user_spaces))
+        // Profile extras and private notes
+        .route(
+            "/users/@me/profile",
+            get(profiles::get_my_profile).patch(profiles::update_profile),
+        )
+        .route("/users/@me/notes", get(profiles::list_notes))
+        .route("/users/@me/notes/{user_id}", put(profiles::set_note))
+        .route("/users/{user_id}/profile", get(profiles::get_profile))
         .route(
             "/users/@me/channels",
             get(users::get_current_user_channels).post(users::create_dm_channel),
@@ -379,7 +391,58 @@ fn api_routes(state: &AppState) -> Router<AppState> {
             "/channels/{channel_id}/threads",
             get(messages::list_active_threads),
         )
+        .route("/channels/{channel_id}/polls", post(polls::create_poll))
+        .route(
+            "/channels/{channel_id}/polls/{message_id}/answers/{answer_id}/@me",
+            put(polls::vote).delete(polls::unvote),
+        )
+        .route(
+            "/channels/{channel_id}/polls/{message_id}/expire",
+            post(polls::expire_poll),
+        )
         .route("/channels/{channel_id}/pins", get(messages::list_pins))
+        // Incoming webhooks: managed per channel, executed by secret URL.
+        .route(
+            "/channels/{channel_id}/webhooks",
+            get(webhooks::list_channel_webhooks).post(webhooks::create_webhook),
+        )
+        .route(
+            "/spaces/{space_id}/webhooks",
+            get(webhooks::list_space_webhooks),
+        )
+        .route(
+            "/webhooks/{webhook_id}",
+            get(webhooks::get_webhook)
+                .patch(webhooks::update_webhook)
+                .delete(webhooks::delete_webhook),
+        )
+        .route(
+            "/webhooks/{webhook_id}/{token}",
+            get(webhooks::get_webhook_with_token).post(webhooks::execute_webhook),
+        )
+        .route(
+            "/webhooks/{webhook_id}/{token}/messages/{message_id}",
+            patch(webhooks::edit_webhook_message).delete(webhooks::delete_webhook_message),
+        )
+        // Scheduled events
+        .route(
+            "/spaces/{space_id}/events",
+            get(scheduled_events::list_events).post(scheduled_events::create_event),
+        )
+        .route(
+            "/spaces/{space_id}/events/{event_id}",
+            get(scheduled_events::get_event)
+                .patch(scheduled_events::update_event)
+                .delete(scheduled_events::delete_event),
+        )
+        .route(
+            "/spaces/{space_id}/events/{event_id}/users",
+            get(scheduled_events::list_event_users),
+        )
+        .route(
+            "/spaces/{space_id}/events/{event_id}/users/@me",
+            put(scheduled_events::add_interest).delete(scheduled_events::remove_interest),
+        )
         .route(
             "/channels/{channel_id}/pins/{message_id}",
             put(messages::pin_message).delete(messages::unpin_message),
@@ -502,6 +565,10 @@ fn api_routes(state: &AppState) -> Router<AppState> {
         .route(
             "/channels/{channel_id}/voice-status",
             get(voice::get_voice_status),
+        )
+        .route(
+            "/spaces/{space_id}/voice-states/{user_id}",
+            patch(crate::voice::stage::update_stage_voice_state),
         )
         .route("/channels/{channel_id}/voice/join", post(voice::join_voice))
         .route(

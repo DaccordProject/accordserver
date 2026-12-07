@@ -10,13 +10,16 @@ pub mod member;
 pub mod message;
 pub mod mute;
 pub mod permission;
+pub mod poll;
 pub mod presence;
 pub mod role;
+pub mod scheduled_event;
 pub mod settings;
 pub mod soundboard;
 pub mod space;
 pub mod user;
 pub mod voice;
+pub mod webhook;
 
 use serde::Serialize;
 
