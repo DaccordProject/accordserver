@@ -871,8 +871,26 @@ pub async fn pin_message(
     Path((channel_id, message_id)): Path<(String, String)>,
     auth: AuthUser,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_channel_permission(&state.db, &channel_id, &auth, "manage_messages").await?;
-    db::messages::pin_message(&state.db, &channel_id, &message_id, state.db_is_postgres).await?;
+    let space_id =
+        require_channel_permission(&state.db, &channel_id, &auth, "manage_messages").await?;
+    let target = db::messages::get_message_row(&state.db, &message_id).await?;
+    if target.channel_id != channel_id {
+        return Err(AppError::NotFound("unknown_message".to_string()));
+    }
+    let newly_pinned =
+        db::messages::pin_message(&state.db, &channel_id, &message_id, state.db_is_postgres)
+            .await?;
+    // Post a pin system message once per pin, never on repeats or DMs.
+    if newly_pinned && !space_id.is_empty() {
+        super::system_messages::broadcast_pin_message(
+            &state,
+            &channel_id,
+            &space_id,
+            &auth.user_id,
+            &message_id,
+        )
+        .await;
+    }
     Ok(Json(serde_json::json!({ "data": null })))
 }
 
