@@ -1366,7 +1366,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                                     // DM calls have no channel type or timeout to
                                                     // check; participation was enough.
                                                     if !is_dm {
-                                                        if channel.channel_type != "voice" {
+                                                        if !crate::voice::stage::is_voice_type(&channel.channel_type) {
                                                             continue;
                                                         }
                                                         // Timed-out members cannot connect to voice.
@@ -1379,11 +1379,22 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                                         ).await.is_err() {
                                                             continue;
                                                         }
+                                                        if crate::voice::moderation::require_room(
+                                                            &state, &channel, &auth_user,
+                                                        ).await.is_err() {
+                                                            continue;
+                                                        }
                                                     }
 
                                                     let (voice_state, prev) = crate::voice::state::join_voice_channel(
                                                         &state, &user_id, scope_space_id.as_deref(), &channel_id,
                                                         &session_id, self_mute, self_deaf, self_video, self_stream,
+                                                    );
+                                                    let policy = crate::voice::moderation::policy_for_join(
+                                                        &state, scope_space_id.as_deref(), &channel_id, &user_id,
+                                                    ).await;
+                                                    let voice_state = crate::voice::moderation::record_join(
+                                                        &state, voice_state, policy,
                                                     );
 
                                                     // Clean up old LiveKit room if the user moved channels
@@ -1410,7 +1421,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                                             .ok()
                                                             .and_then(|u| u.display_name.or(Some(u.username)))
                                                             .unwrap_or_else(|| user_id.clone());
-                                                        let server_update = match lk.generate_token(&user_id, &display_name, &channel_id) {
+                                                        let server_update = match lk.generate_token_with_policy(&user_id, &display_name, &channel_id, &policy) {
                                                             Ok(token) => serde_json::json!({
                                                                 "op": events::opcode::EVENT,
                                                                 "type": "voice.server_update",
@@ -1452,6 +1463,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                                             self_stream: false,
                                                             self_video: false,
                                                             suppress: false,
+                                                            request_to_speak_timestamp: None,
                                                         };
                                                         // Routed to the space, or to the DM
                                                         // participants when there is none — a
@@ -1511,6 +1523,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 self_stream: false,
                 self_video: false,
                 suppress: false,
+                request_to_speak_timestamp: None,
             };
             // Reaches DM participants as well as spaces; dropping the socket
             // mid-call used to leave the other side of a DM call showing a
