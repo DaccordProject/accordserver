@@ -60,8 +60,8 @@ pub fn intent_for_event(event_type: &str) -> Option<&'static str> {
         // Profile changes are already fanned out only to shared spaces, DM
         // peers and friends, and every client renders usernames and avatars
         // regardless of which intents it asked for.
-        "user.update" => None,        // always delivered
-        "interaction.create" => None, // always delivered
+        "user.update" => None, // always delivered
+        "interaction.create" | "interaction.success" | "application_commands.update" => None,
         _ => None,
     }
 }
