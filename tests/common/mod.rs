@@ -86,6 +86,8 @@ impl TestServer {
                 "invites",
                 "emoji_roles",
                 "emojis",
+                "message_stickers",
+                "stickers",
                 "soundboard_sounds",
                 "bot_tokens",
                 "applications",
