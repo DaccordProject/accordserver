@@ -352,7 +352,7 @@ pub async fn insert_remote_message(
     Ok(Some(get_message_row(pool, msg.id).await?))
 }
 
-/// Creates a system message with a custom type (e.g. "member_join", "member_leave").
+/// Creates a system message with a custom type (e.g. "member_join", "member_leave", "pin").
 /// Unlike `create_message`, this sets the `type` column to the given value.
 pub async fn create_system_message(
     pool: &AnyPool,
@@ -362,10 +362,34 @@ pub async fn create_system_message(
     content: &str,
     message_type: &str,
 ) -> Result<MessageRow, AppError> {
+    create_system_message_with_reply(
+        pool,
+        channel_id,
+        author_id,
+        space_id,
+        content,
+        message_type,
+        None,
+    )
+    .await
+}
+
+/// Creates a system message with a custom type and an optional `reply_to`
+/// reference (used e.g. by `"pin"` system messages pointing at the pinned
+/// message).
+pub async fn create_system_message_with_reply(
+    pool: &AnyPool,
+    channel_id: &str,
+    author_id: &str,
+    space_id: &str,
+    content: &str,
+    message_type: &str,
+    reply_to: Option<&str>,
+) -> Result<MessageRow, AppError> {
     let id = snowflake::generate();
 
     sqlx::query(&super::q(
-        "INSERT INTO messages (id, channel_id, space_id, author_id, content, type, tts, embeds) VALUES (?, ?, ?, ?, ?, ?, FALSE, '[]')"
+        "INSERT INTO messages (id, channel_id, space_id, author_id, content, type, tts, embeds, reply_to) VALUES (?, ?, ?, ?, ?, ?, FALSE, '[]', ?)"
     ))
     .bind(&id)
     .bind(channel_id)
@@ -373,6 +397,7 @@ pub async fn create_system_message(
     .bind(author_id)
     .bind(content)
     .bind(message_type)
+    .bind(reply_to)
     .execute(pool)
     .await?;
 
@@ -598,27 +623,30 @@ pub async fn bulk_delete_messages(
     Ok(())
 }
 
+/// Pins `message_id` in `channel_id`. Returns `Ok(true)` if this call newly
+/// pinned the message, or `Ok(false)` if it was already pinned.
 pub async fn pin_message(
     pool: &AnyPool,
     channel_id: &str,
     message_id: &str,
     is_postgres: bool,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let sql = if is_postgres {
         "INSERT INTO pinned_messages (channel_id, message_id) VALUES (?, ?) ON CONFLICT DO NOTHING"
     } else {
         "INSERT OR IGNORE INTO pinned_messages (channel_id, message_id) VALUES (?, ?)"
     };
-    sqlx::query(&super::q(sql))
+    let result = sqlx::query(&super::q(sql))
         .bind(channel_id)
         .bind(message_id)
         .execute(pool)
         .await?;
+    let newly_pinned = result.rows_affected() > 0;
     sqlx::query(&super::q("UPDATE messages SET pinned = TRUE WHERE id = ?"))
         .bind(message_id)
         .execute(pool)
         .await?;
-    Ok(())
+    Ok(newly_pinned)
 }
 
 pub async fn unpin_message(
