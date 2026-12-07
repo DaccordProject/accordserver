@@ -15,10 +15,16 @@ pub fn join_voice_channel(
     self_video: bool,
     self_stream: bool,
 ) -> (VoiceState, Option<String>) {
-    let previous_channel = state
+    let previous = state
         .voice_states
         .get(user_id)
-        .and_then(|vs| vs.channel_id.clone());
+        .map(|vs| (vs.channel_id.clone(), vs.session_id.clone()));
+    if let Some((_, ref prev_session)) = previous {
+        if prev_session != session_id {
+            state.security.voice_media.remove(prev_session);
+        }
+    }
+    let previous_channel = previous.and_then(|(ch, _)| ch);
 
     let voice_state = VoiceState {
         user_id: user_id.to_string(),
@@ -62,7 +68,11 @@ pub fn update_voice_state(
 
 /// Leave voice. Returns the old VoiceState if the user was in voice.
 pub fn leave_voice_channel(state: &AppState, user_id: &str) -> Option<VoiceState> {
-    state.voice_states.remove(user_id).map(|(_, vs)| vs)
+    let removed = state.voice_states.remove(user_id).map(|(_, vs)| vs);
+    if let Some(ref vs) = removed {
+        state.security.voice_media.remove(&vs.session_id);
+    }
+    removed
 }
 
 /// Get all voice states for a given channel.

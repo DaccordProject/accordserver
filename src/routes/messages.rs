@@ -258,12 +258,20 @@ pub async fn create_message(
                     db::attachments::get_attachments_for_message(&state.db, thread_id)
                         .await
                         .unwrap_or_default();
-                let parent_json = message_row_to_json_full(
+                let mut parent_json = message_row_to_json_full(
                     &parent_msg,
                     &parent_attachments,
                     None,
                     Some(reply_count),
                 );
+                if let Ok(parent_polls) =
+                    db::polls::polls_for_messages(&state.db, std::slice::from_ref(thread_id), None)
+                        .await
+                {
+                    if let Some(poll) = parent_polls.get(thread_id) {
+                        parent_json["poll"] = poll.clone();
+                    }
+                }
                 let update_event = serde_json::json!({
                     "op": 0,
                     "type": "message.update",
@@ -714,7 +722,16 @@ pub async fn update_message(
 
     // Load existing attachments for the response
     let attachments = db::attachments::get_attachments_for_message(&state.db, &message_id).await?;
-    let json = message_row_to_json_with_attachments(&msg, &attachments, None);
+    let mut json = message_row_to_json_with_attachments(&msg, &attachments, None);
+    // Keep a poll on the edited message, so clients don't drop it.
+    let broadcast_polls =
+        db::polls::polls_for_messages(&state.db, std::slice::from_ref(&message_id), None).await?;
+    let has_poll = if let Some(poll) = broadcast_polls.get(&message_id) {
+        json["poll"] = poll.clone();
+        true
+    } else {
+        false
+    };
 
     // Broadcast to gateway
     let channel = db::channels::get_channel_row(&state.db, &channel_id).await?;
@@ -756,6 +773,18 @@ pub async fn update_message(
                 payload,
             )
             .await;
+        }
+    }
+
+    if has_poll {
+        let caller_polls = db::polls::polls_for_messages(
+            &state.db,
+            std::slice::from_ref(&message_id),
+            Some(&auth.user_id),
+        )
+        .await?;
+        if let Some(poll) = caller_polls.get(&message_id) {
+            json["poll"] = poll.clone();
         }
     }
 
@@ -871,8 +900,26 @@ pub async fn pin_message(
     Path((channel_id, message_id)): Path<(String, String)>,
     auth: AuthUser,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_channel_permission(&state.db, &channel_id, &auth, "manage_messages").await?;
-    db::messages::pin_message(&state.db, &channel_id, &message_id, state.db_is_postgres).await?;
+    let space_id =
+        require_channel_permission(&state.db, &channel_id, &auth, "manage_messages").await?;
+    let target = db::messages::get_message_row(&state.db, &message_id).await?;
+    if target.channel_id != channel_id {
+        return Err(AppError::NotFound("unknown_message".to_string()));
+    }
+    let newly_pinned =
+        db::messages::pin_message(&state.db, &channel_id, &message_id, state.db_is_postgres)
+            .await?;
+    // Post a pin system message once per pin, never on repeats or DMs.
+    if newly_pinned && !space_id.is_empty() {
+        super::system_messages::broadcast_pin_message(
+            &state,
+            &channel_id,
+            &space_id,
+            &auth.user_id,
+            &message_id,
+        )
+        .await;
+    }
     Ok(Json(serde_json::json!({ "data": null })))
 }
 
@@ -1171,6 +1218,7 @@ pub async fn messages_to_json(
     let attachments_map = db::attachments::get_attachments_for_messages(pool, &ids).await?;
     let reply_counts = db::messages::get_thread_reply_counts(pool, &ids).await?;
     let webhook_names = db::webhooks::usernames_for_messages(pool, &ids).await?;
+    let polls = db::polls::polls_for_messages(pool, &ids, current_user_id).await?;
     Ok(rows
         .iter()
         .map(|row| {
@@ -1183,6 +1231,9 @@ pub async fn messages_to_json(
             // A webhook call may post under its own display name.
             if let Some(name) = webhook_names.get(&row.id) {
                 json["webhook_author"] = serde_json::json!({ "name": name });
+            }
+            if let Some(poll) = polls.get(&row.id) {
+                json["poll"] = poll.clone();
             }
             json
         })
@@ -1202,6 +1253,7 @@ pub async fn messages_to_forum_json(
     let attachments_map = db::attachments::get_attachments_for_messages(pool, &ids).await?;
     let reply_counts = db::messages::get_thread_reply_counts(pool, &ids).await?;
     let last_reply_timestamps = db::messages::get_last_reply_timestamps(pool, &ids).await?;
+    let polls = db::polls::polls_for_messages(pool, &ids, current_user_id).await?;
     Ok(rows
         .iter()
         .map(|row| {
@@ -1213,6 +1265,9 @@ pub async fn messages_to_forum_json(
             let mut json = message_row_to_json_full(row, atts, reactions_map.get(&row.id), count);
             if let Some(ts) = last_reply_timestamps.get(&row.id) {
                 json["last_reply_at"] = serde_json::Value::String(ts.clone());
+            }
+            if let Some(poll) = polls.get(&row.id) {
+                json["poll"] = poll.clone();
             }
             json
         })
