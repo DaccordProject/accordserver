@@ -58,6 +58,8 @@ pub struct SecurityState {
     /// The voice-moderation policy LiveKit currently enforces, per voice
     /// session id.
     pub voice_media: dashmap::DashMap<String, crate::voice::moderation::MediaPolicy>,
+    /// Voice sessions brought up to speak on a stage.
+    pub stage_speakers: dashmap::DashSet<String>,
 }
 
 impl Default for SecurityState {
@@ -70,6 +72,7 @@ impl Default for SecurityState {
             upload_limits: dashmap::DashMap::new(),
             voice_cleanup: tokio::sync::Mutex::new(()),
             voice_media: dashmap::DashMap::new(),
+            stage_speakers: dashmap::DashSet::new(),
         }
     }
 }
@@ -166,8 +169,11 @@ async fn drop_voice_session(state: &AppState, old: &VoiceState) {
         .is_some()
     {
         state.security.voice_media.remove(&old.session_id);
+        state.security.stage_speakers.remove(&old.session_id);
         let mut left = old.clone();
         left.channel_id = None;
+        left.suppress = false;
+        left.request_to_speak_timestamp = None;
         crate::routes::voice::broadcast_voice_state_update(
             state,
             channel,
