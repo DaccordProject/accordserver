@@ -131,7 +131,7 @@ fn source_name(source: TrackSource) -> String {
 }
 
 /// The synthetic identity used to evaluate another user's channel rights.
-async fn auth_for(state: &AppState, user_id: &str) -> Option<AuthUser> {
+pub(crate) async fn auth_for(state: &AppState, user_id: &str) -> Option<AuthUser> {
     let user = db::users::get_user(&state.db, user_id).await.ok()?;
     if user.disabled {
         return None;
@@ -146,12 +146,14 @@ async fn auth_for(state: &AppState, user_id: &str) -> Option<AuthUser> {
 }
 
 /// The media policy of `user_id` in the space channel `channel_id`. Rights
-/// that cannot be resolved are denied.
+/// that cannot be resolved are denied. On a stage, only a session brought up
+/// to speak (`session_id`) may; a fresh join (`None`) is in the audience.
 pub async fn media_policy(
     state: &AppState,
     space_id: &str,
     channel_id: &str,
     user_id: &str,
+    session_id: Option<&str>,
 ) -> MediaPolicy {
     let (mute, deaf) = match db::members::get_member_row(&state.db, space_id, user_id).await {
         Ok(row) => (row.mute, row.deaf),
@@ -171,11 +173,14 @@ pub async fn media_policy(
             Err(_) => (false, false),
         }
     };
+    let audience = crate::voice::stage::is_stage(state, channel_id).await
+        && !session_id.is_some_and(|s| state.security.stage_speakers.contains(s));
     MediaPolicy {
         mute,
         deaf,
-        suppress: !speak,
-        stream,
+        suppress: !speak || audience,
+        // The audience shows nothing either: no camera, no screen.
+        stream: stream && !audience,
     }
 }
 
@@ -188,7 +193,7 @@ pub async fn policy_for_join(
     user_id: &str,
 ) -> MediaPolicy {
     match space_id {
-        Some(space_id) => media_policy(state, space_id, channel_id, user_id).await,
+        Some(space_id) => media_policy(state, space_id, channel_id, user_id, None).await,
         None => MediaPolicy::OPEN,
     }
 }
@@ -227,7 +232,14 @@ pub async fn sync_session(state: &AppState, current: &VoiceState) {
     else {
         return;
     };
-    let policy = media_policy(state, space_id, channel_id, &current.user_id).await;
+    let policy = media_policy(
+        state,
+        space_id,
+        channel_id,
+        &current.user_id,
+        Some(&current.session_id),
+    )
+    .await;
 
     let flags_changed = current.mute != policy.mute
         || current.deaf != policy.deaf
@@ -293,12 +305,19 @@ pub async fn refresh_member(state: &AppState, space_id: &str, user_id: &str) {
 
 /// Forgets policies of sessions that no longer exist.
 pub fn prune(state: &AppState) {
-    state.security.voice_media.retain(|session_id, _| {
-        state
-            .voice_states
-            .iter()
-            .any(|vs| vs.value().session_id == *session_id)
-    });
+    let live: std::collections::HashSet<String> = state
+        .voice_states
+        .iter()
+        .map(|vs| vs.value().session_id.clone())
+        .collect();
+    state
+        .security
+        .voice_media
+        .retain(|session_id, _| live.contains(session_id));
+    state
+        .security
+        .stage_speakers
+        .retain(|session_id| live.contains(session_id));
 }
 
 /// Refuses a join into a full channel. Members who can move others may still
@@ -354,7 +373,7 @@ pub async fn validate_move(
     if channel.space_id.as_deref() != Some(space_id) {
         return Err(AppError::NotFound("channel not found in this space".into()));
     }
-    if channel.channel_type != "voice" {
+    if !crate::voice::stage::is_voice_type(&channel.channel_type) {
         return Err(AppError::BadRequest("channel_not_voice".into()));
     }
 
@@ -400,7 +419,7 @@ pub async fn move_member(
         return Ok(false);
     }
 
-    let policy = media_policy(state, space_id, channel_id, user_id).await;
+    let policy = media_policy(state, space_id, channel_id, user_id, None).await;
 
     // Prepare LiveKit room and join token before mutating in-memory voice
     // state so a LiveKit failure does not leave voice state out of sync.
