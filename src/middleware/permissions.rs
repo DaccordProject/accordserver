@@ -19,6 +19,7 @@ pub const DEFAULT_EVERYONE_PERMISSIONS: &[&str] = &[
     "embed_links",
     "attach_files",
     "use_external_emojis",
+    "use_external_stickers",
     "stream",
     "use_soundboard",
     "create_threads",
@@ -40,6 +41,7 @@ pub const MODERATOR_PERMISSIONS: &[&str] = &[
     "embed_links",
     "attach_files",
     "use_external_emojis",
+    "use_external_stickers",
     "stream",
     // Moderation extras
     "kick_members",
@@ -71,6 +73,7 @@ pub const ADMIN_PERMISSIONS: &[&str] = &[
     "embed_links",
     "attach_files",
     "use_external_emojis",
+    "use_external_stickers",
     "stream",
     // Moderation
     "kick_members",

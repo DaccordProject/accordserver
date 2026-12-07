@@ -300,6 +300,9 @@ async fn run_main_server(config: Config) {
             }
         }
     });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let events_ticker =
+        accordserver::routes::scheduled_events::spawn_ticker(state.clone(), shutdown_rx);
     tokio::spawn(accordserver::automod::run(state.clone()));
     accordserver::routes::experiences::spawn_maintenance(state.clone());
     let app = accordserver::routes::router(state);
@@ -312,10 +315,54 @@ async fn run_main_server(config: Config) {
     status_line(format!("  \x1b[32m→ listening on {actual_addr}\x1b[0m"));
     eprintln!();
 
+    let shutdown_signal = {
+        let shutdown_tx = shutdown_tx.clone();
+        async move {
+            wait_for_shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        }
+    };
+
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal)
     .await
     .expect("server error");
+
+    let _ = shutdown_tx.send(true);
+    if let Err(err) = events_ticker.await {
+        tracing::warn!("scheduled events ticker join error: {err}");
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!("failed to install Ctrl+C handler: {err}");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!("failed to install SIGTERM handler: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
