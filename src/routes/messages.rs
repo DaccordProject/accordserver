@@ -95,7 +95,7 @@ pub async fn get_message(
 /// (already resolved into `msg.mentions` at insert time), skipping the author so
 /// self-mentions never badge yourself. This is what makes the red mention badge
 /// survive a reconnect — the live gateway event only updates open clients.
-async fn apply_mention_counts(state: &AppState, msg: &MessageRow) {
+pub(super) async fn apply_mention_counts(state: &AppState, msg: &MessageRow) {
     let mentions: Vec<String> = serde_json::from_str(&msg.mentions).unwrap_or_default();
     for uid in &mentions {
         if uid == &msg.author_id {
@@ -258,12 +258,20 @@ pub async fn create_message(
                     db::attachments::get_attachments_for_message(&state.db, thread_id)
                         .await
                         .unwrap_or_default();
-                let parent_json = message_row_to_json_full(
+                let mut parent_json = message_row_to_json_full(
                     &parent_msg,
                     &parent_attachments,
                     None,
                     Some(reply_count),
                 );
+                if let Ok(parent_polls) =
+                    db::polls::polls_for_messages(&state.db, std::slice::from_ref(thread_id), None)
+                        .await
+                {
+                    if let Some(poll) = parent_polls.get(thread_id) {
+                        parent_json["poll"] = poll.clone();
+                    }
+                }
                 let update_event = serde_json::json!({
                     "op": 0,
                     "type": "message.update",
@@ -714,7 +722,16 @@ pub async fn update_message(
 
     // Load existing attachments for the response
     let attachments = db::attachments::get_attachments_for_message(&state.db, &message_id).await?;
-    let json = message_row_to_json_with_attachments(&msg, &attachments, None);
+    let mut json = message_row_to_json_with_attachments(&msg, &attachments, None);
+    // Keep a poll on the edited message, so clients don't drop it.
+    let broadcast_polls =
+        db::polls::polls_for_messages(&state.db, std::slice::from_ref(&message_id), None).await?;
+    let has_poll = if let Some(poll) = broadcast_polls.get(&message_id) {
+        json["poll"] = poll.clone();
+        true
+    } else {
+        false
+    };
 
     // Broadcast to gateway
     let channel = db::channels::get_channel_row(&state.db, &channel_id).await?;
@@ -756,6 +773,18 @@ pub async fn update_message(
                 payload,
             )
             .await;
+        }
+    }
+
+    if has_poll {
+        let caller_polls = db::polls::polls_for_messages(
+            &state.db,
+            std::slice::from_ref(&message_id),
+            Some(&auth.user_id),
+        )
+        .await?;
+        if let Some(poll) = caller_polls.get(&message_id) {
+            json["poll"] = poll.clone();
         }
     }
 
@@ -1188,6 +1217,7 @@ pub async fn messages_to_json(
         db::messages::get_reactions_for_messages(pool, &ids, current_user_id).await?;
     let attachments_map = db::attachments::get_attachments_for_messages(pool, &ids).await?;
     let reply_counts = db::messages::get_thread_reply_counts(pool, &ids).await?;
+    let polls = db::polls::polls_for_messages(pool, &ids, current_user_id).await?;
     Ok(rows
         .iter()
         .map(|row| {
@@ -1196,7 +1226,11 @@ pub async fn messages_to_json(
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
             let count = reply_counts.get(&row.id).copied();
-            message_row_to_json_full(row, atts, reactions_map.get(&row.id), count)
+            let mut json = message_row_to_json_full(row, atts, reactions_map.get(&row.id), count);
+            if let Some(poll) = polls.get(&row.id) {
+                json["poll"] = poll.clone();
+            }
+            json
         })
         .collect())
 }
@@ -1214,6 +1248,7 @@ pub async fn messages_to_forum_json(
     let attachments_map = db::attachments::get_attachments_for_messages(pool, &ids).await?;
     let reply_counts = db::messages::get_thread_reply_counts(pool, &ids).await?;
     let last_reply_timestamps = db::messages::get_last_reply_timestamps(pool, &ids).await?;
+    let polls = db::polls::polls_for_messages(pool, &ids, current_user_id).await?;
     Ok(rows
         .iter()
         .map(|row| {
@@ -1225,6 +1260,9 @@ pub async fn messages_to_forum_json(
             let mut json = message_row_to_json_full(row, atts, reactions_map.get(&row.id), count);
             if let Some(ts) = last_reply_timestamps.get(&row.id) {
                 json["last_reply_at"] = serde_json::Value::String(ts.clone());
+            }
+            if let Some(poll) = polls.get(&row.id) {
+                json["poll"] = poll.clone();
             }
             json
         })
