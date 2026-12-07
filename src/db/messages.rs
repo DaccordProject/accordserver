@@ -31,10 +31,48 @@ fn row_to_message(row: sqlx::any::AnyRow) -> MessageRow {
     }
 }
 
-const SELECT_MESSAGES: &str = "SELECT id, channel_id, space_id, author_id, content, type, created_at, edited_at, tts, pinned, mention_everyone, mentions, mention_roles, embeds, reply_to, flags, webhook_id, thread_id, title, origin FROM messages";
+const MESSAGE_COLUMNS: [&str; 20] = [
+    "id",
+    "channel_id",
+    "space_id",
+    "author_id",
+    "content",
+    "type",
+    "created_at",
+    "edited_at",
+    "tts",
+    "pinned",
+    "mention_everyone",
+    "mentions",
+    "mention_roles",
+    "embeds",
+    "reply_to",
+    "flags",
+    "webhook_id",
+    "thread_id",
+    "title",
+    "origin",
+];
+
+/// Build the canonical `SELECT ... FROM messages [alias]` projection so every
+/// query feeding `row_to_message` stays in sync with `MessageRow`.
+fn select_messages(alias: Option<&str>) -> String {
+    match alias {
+        Some(a) => {
+            let cols = MESSAGE_COLUMNS
+                .iter()
+                .map(|col| format!("{a}.{col}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("SELECT {cols} FROM messages {a}")
+        }
+        None => format!("SELECT {} FROM messages", MESSAGE_COLUMNS.join(", ")),
+    }
+}
 
 pub async fn get_message_row(pool: &AnyPool, message_id: &str) -> Result<MessageRow, AppError> {
-    let row = sqlx::query(&super::q(&format!("{SELECT_MESSAGES} WHERE id = ?")))
+    let select = select_messages(None);
+    let row = sqlx::query(&super::q(&format!("{select} WHERE id = ?")))
         .bind(message_id)
         .fetch_optional(pool)
         .await?
@@ -50,11 +88,12 @@ pub async fn list_messages(
     limit: i64,
     thread_id: Option<&str>,
 ) -> Result<Vec<MessageRow>, AppError> {
+    let select = select_messages(None);
     let rows = match (after, thread_id) {
         (Some(after_id), Some(tid)) => {
             // Thread replies after a cursor
             sqlx::query(&super::q(&format!(
-                "{SELECT_MESSAGES} WHERE channel_id = ? AND thread_id = ? AND id > ? ORDER BY id ASC LIMIT ?"
+                "{select} WHERE channel_id = ? AND thread_id = ? AND id > ? ORDER BY id ASC LIMIT ?"
             )))
             .bind(channel_id)
             .bind(tid)
@@ -66,7 +105,7 @@ pub async fn list_messages(
         (None, Some(tid)) => {
             // Thread replies (oldest first)
             sqlx::query(&super::q(&format!(
-                "{SELECT_MESSAGES} WHERE channel_id = ? AND thread_id = ? ORDER BY id ASC LIMIT ?"
+                "{select} WHERE channel_id = ? AND thread_id = ? ORDER BY id ASC LIMIT ?"
             )))
             .bind(channel_id)
             .bind(tid)
@@ -77,7 +116,7 @@ pub async fn list_messages(
         (Some(after_id), None) => {
             // Main channel feed after a cursor (exclude thread replies)
             sqlx::query(&super::q(&format!(
-                "{SELECT_MESSAGES} WHERE channel_id = ? AND thread_id IS NULL AND id > ? ORDER BY id ASC LIMIT ?"
+                "{select} WHERE channel_id = ? AND thread_id IS NULL AND id > ? ORDER BY id ASC LIMIT ?"
             )))
             .bind(channel_id)
             .bind(after_id)
@@ -88,7 +127,7 @@ pub async fn list_messages(
         (None, None) => {
             // Main channel feed (exclude thread replies)
             sqlx::query(&super::q(&format!(
-                "{SELECT_MESSAGES} WHERE channel_id = ? AND thread_id IS NULL ORDER BY id DESC LIMIT ?"
+                "{select} WHERE channel_id = ? AND thread_id IS NULL ORDER BY id DESC LIMIT ?"
             )))
             .bind(channel_id)
             .bind(limit + 1)
@@ -121,10 +160,11 @@ pub async fn list_forum_posts(
         _ => "ORDER BY m.id DESC",
     };
 
+    let select = select_messages(Some("m"));
     let rows = if let Some(after_id) = after {
         // For cursor-based pagination with sorting, use id as cursor
         let sql = format!(
-            "SELECT m.id, m.channel_id, m.space_id, m.author_id, m.content, m.type, m.created_at, m.edited_at, m.tts, m.pinned, m.mention_everyone, m.mentions, m.mention_roles, m.embeds, m.reply_to, m.flags, m.webhook_id, m.thread_id, m.title FROM messages m WHERE m.channel_id = ? AND m.thread_id IS NULL AND m.id > ? {order_clause} LIMIT ?"
+            "{select} WHERE m.channel_id = ? AND m.thread_id IS NULL AND m.id > ? {order_clause} LIMIT ?"
         );
         sqlx::query(&super::q(&sql))
             .bind(channel_id)
@@ -134,7 +174,7 @@ pub async fn list_forum_posts(
             .await?
     } else {
         let sql = format!(
-            "SELECT m.id, m.channel_id, m.space_id, m.author_id, m.content, m.type, m.created_at, m.edited_at, m.tts, m.pinned, m.mention_everyone, m.mentions, m.mention_roles, m.embeds, m.reply_to, m.flags, m.webhook_id, m.thread_id, m.title FROM messages m WHERE m.channel_id = ? AND m.thread_id IS NULL {order_clause} LIMIT ?"
+            "{select} WHERE m.channel_id = ? AND m.thread_id IS NULL {order_clause} LIMIT ?"
         );
         sqlx::query(&super::q(&sql))
             .bind(channel_id)
@@ -663,7 +703,8 @@ pub async fn search_messages(
     let placeholders: Vec<&str> = params.channel_ids.iter().map(|_| "?").collect();
     let in_clause = placeholders.join(", ");
 
-    let mut sql = format!("{SELECT_MESSAGES} WHERE space_id = ? AND channel_id IN ({in_clause})");
+    let select = select_messages(None);
+    let mut sql = format!("{select} WHERE space_id = ? AND channel_id IN ({in_clause})");
     // We'll track bind values in order after space_id and channel_ids
     let mut bind_strings: Vec<String> = Vec::new();
 
@@ -715,12 +756,14 @@ pub async fn list_pinned_messages(
     pool: &AnyPool,
     channel_id: &str,
 ) -> Result<Vec<MessageRow>, AppError> {
-    let rows = sqlx::query(&super::q(
-        "SELECT m.id, m.channel_id, m.space_id, m.author_id, m.content, m.type, m.created_at, m.edited_at, m.tts, m.pinned, m.mention_everyone, m.mentions, m.mention_roles, m.embeds, m.reply_to, m.flags, m.webhook_id, m.thread_id FROM messages m INNER JOIN pinned_messages p ON m.id = p.message_id WHERE p.channel_id = ? ORDER BY p.pinned_at DESC"
-    ))
-    .bind(channel_id)
-    .fetch_all(pool)
-    .await?;
+    let select = select_messages(Some("m"));
+    let sql = format!(
+        "{select} INNER JOIN pinned_messages p ON m.id = p.message_id WHERE p.channel_id = ? ORDER BY p.pinned_at DESC"
+    );
+    let rows = sqlx::query(&super::q(&sql))
+        .bind(channel_id)
+        .fetch_all(pool)
+        .await?;
 
     Ok(rows.into_iter().map(row_to_message).collect())
 }
@@ -813,8 +856,9 @@ pub async fn list_active_threads(
     pool: &AnyPool,
     channel_id: &str,
 ) -> Result<Vec<MessageRow>, AppError> {
+    let select = select_messages(None);
     let sql = format!(
-        "{SELECT_MESSAGES} WHERE channel_id = ? AND id IN (SELECT DISTINCT thread_id FROM messages WHERE thread_id IS NOT NULL AND channel_id = ?) ORDER BY id DESC"
+        "{select} WHERE channel_id = ? AND id IN (SELECT DISTINCT thread_id FROM messages WHERE thread_id IS NOT NULL AND channel_id = ?) ORDER BY id DESC"
     );
     let sql = super::q(&sql);
     let rows = sqlx::query(&sql)
