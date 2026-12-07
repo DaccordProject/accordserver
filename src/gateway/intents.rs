@@ -38,9 +38,13 @@ pub fn intent_for_event(event_type: &str) -> Option<&'static str> {
         | "channel.reorder"
         | "channel.pins_update" => Some("spaces"),
         "role.create" | "role.update" | "role.delete" => Some("spaces"),
-        "reaction.add" | "reaction.remove" | "reaction.clear" | "reaction.clear_emoji" => {
-            Some("message_reactions")
-        }
+        "reaction.add"
+        | "reaction.remove"
+        | "reaction.clear"
+        | "reaction.clear_emoji"
+        | "super_reaction.add"
+        | "super_reaction.remove"
+        | "super_reaction.clear" => Some("message_reactions"),
         "typing.start" => Some("message_typing"),
         "presence.update" => Some("presences"),
         "voice.state_update" | "voice.server_update" | "voice.signal" => Some("voice_states"),

@@ -79,6 +79,7 @@ impl TestServer {
                 "poll_votes",
                 "poll_answers",
                 "polls",
+                "super_reactions",
                 "reactions",
                 "pinned_messages",
                 "attachments",

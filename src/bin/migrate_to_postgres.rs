@@ -164,6 +164,10 @@ const TABLES: &[TableDef] = &[
         ],
     },
     TableDef {
+        name: "super_reactions",
+        columns: &["message_id", "user_id", "emoji_name", "created_at"],
+    },
+    TableDef {
         name: "bans",
         columns: &["user_id", "space_id", "reason", "banned_by", "created_at"],
     },
