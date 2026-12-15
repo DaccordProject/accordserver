@@ -1,6 +1,7 @@
 use crate::db;
 use crate::error::AppError;
 use crate::gateway::events::GatewayBroadcast;
+use crate::models::message::MessageRow;
 use crate::routes::messages::message_row_to_json;
 use crate::state::AppState;
 
@@ -112,7 +113,48 @@ pub async fn broadcast_member_join_message(state: &AppState, space_id: &str, use
         }
     };
 
-    let json = message_row_to_json(&msg);
+    broadcast_system_message(state, space_id, &msg).await;
+}
+
+/// Posts a `"pin"` system message in `channel_id` authored by `user_id`,
+/// referencing `pinned_message_id` via `reply_to` so clients can display and
+/// jump to it, and broadcasts it via the gateway. DM channels have no space and
+/// do not call this helper. Failures are logged, never propagated: the pin
+/// itself already succeeded.
+pub async fn broadcast_pin_message(
+    state: &AppState,
+    channel_id: &str,
+    space_id: &str,
+    user_id: &str,
+    pinned_message_id: &str,
+) {
+    let msg = match db::messages::create_system_message_with_reply(
+        &state.db,
+        channel_id,
+        user_id,
+        space_id,
+        "pinned a message to this channel.",
+        "pin",
+        Some(pinned_message_id),
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                "system message: failed to create pin message in channel {}: {:?}",
+                channel_id,
+                e
+            );
+            return;
+        }
+    };
+
+    broadcast_system_message(state, space_id, &msg).await;
+}
+
+async fn broadcast_system_message(state: &AppState, space_id: &str, msg: &MessageRow) {
+    let json = message_row_to_json(msg);
 
     if let Some(ref dispatcher) = *state.gateway_tx.read().await {
         let event = serde_json::json!({

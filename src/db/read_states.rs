@@ -72,23 +72,28 @@ pub async fn get_unread_channels(
         .collect())
 }
 
-/// Mark a channel as read up to a given message ID.
-pub async fn ack_channel(
+async fn upsert_read_state(
     pool: &AnyPool,
     user_id: &str,
     channel_id: &str,
     message_id: &str,
     is_postgres: bool,
+    manual: bool,
 ) -> Result<(), AppError> {
     let now = now_sql(is_postgres);
+    let last_read_expr = if manual {
+        "EXCLUDED.last_read_message_id"
+    } else {
+        "CASE
+             WHEN EXCLUDED.last_read_message_id > COALESCE(read_states.last_read_message_id, '') THEN EXCLUDED.last_read_message_id
+             ELSE read_states.last_read_message_id
+           END"
+    };
     let sql = format!(
         "INSERT INTO read_states (user_id, channel_id, last_read_message_id, mention_count, updated_at)
          VALUES (?, ?, ?, 0, {now})
          ON CONFLICT(user_id, channel_id) DO UPDATE SET
-           last_read_message_id = CASE
-             WHEN EXCLUDED.last_read_message_id > COALESCE(read_states.last_read_message_id, '') THEN EXCLUDED.last_read_message_id
-             ELSE read_states.last_read_message_id
-           END,
+           last_read_message_id = {last_read_expr},
            mention_count = 0,
            updated_at = {now}"
     );
@@ -101,6 +106,30 @@ pub async fn ack_channel(
         .await?;
 
     Ok(())
+}
+
+/// Mark a channel as read up to a given message ID (monotonic: never moves backwards).
+pub async fn ack_channel(
+    pool: &AnyPool,
+    user_id: &str,
+    channel_id: &str,
+    message_id: &str,
+    is_postgres: bool,
+) -> Result<(), AppError> {
+    upsert_read_state(pool, user_id, channel_id, message_id, is_postgres, false).await
+}
+
+/// Set the read position to exactly `message_id` ("mark unread"): unlike
+/// [`ack_channel`] it may move backwards. A `message_id` of `"0"` marks the
+/// whole channel unread.
+pub async fn set_read_position(
+    pool: &AnyPool,
+    user_id: &str,
+    channel_id: &str,
+    message_id: &str,
+    is_postgres: bool,
+) -> Result<(), AppError> {
+    upsert_read_state(pool, user_id, channel_id, message_id, is_postgres, true).await
 }
 
 /// Increment mention count for a user in a channel.

@@ -6,7 +6,7 @@ use crate::models::settings::{ServerSettings, UpdateServerSettings};
 pub async fn get_settings(pool: &AnyPool) -> Result<ServerSettings, AppError> {
     let row = sqlx::query(
         "SELECT max_emoji_size, max_avatar_size, max_sound_size, max_attachment_size, \
-         max_attachments_per_message, upload_requests_per_minute, upload_bytes_per_minute, server_name, registration_policy, max_spaces, \
+         max_attachments_per_message, upload_requests_per_minute, upload_bytes_per_minute, server_name, registration_policy, allow_user_space_creation, max_spaces, \
          max_members_per_space, motd, public_listing, tos_enabled, tos_text, \
          tos_version, tos_url, updated_at \
          FROM server_settings WHERE id = 1",
@@ -24,6 +24,7 @@ pub async fn get_settings(pool: &AnyPool) -> Result<ServerSettings, AppError> {
         upload_bytes_per_minute: row.get("upload_bytes_per_minute"),
         server_name: row.get("server_name"),
         registration_policy: row.get("registration_policy"),
+        allow_user_space_creation: crate::db::get_bool(&row, "allow_user_space_creation"),
         max_spaces: row.get("max_spaces"),
         max_members_per_space: row.get("max_members_per_space"),
         motd: row.get("motd"),
@@ -69,6 +70,9 @@ pub async fn update_settings(
     }
     if input.registration_policy.is_some() {
         sets.push("registration_policy = ?");
+    }
+    if input.allow_user_space_creation.is_some() {
+        sets.push("allow_user_space_creation = ?");
     }
     if input.max_spaces.is_some() {
         sets.push("max_spaces = ?");
@@ -138,6 +142,9 @@ pub async fn update_settings(
         query = query.bind(v);
     }
     if let Some(ref v) = input.registration_policy {
+        query = query.bind(v);
+    }
+    if let Some(v) = input.allow_user_space_creation {
         query = query.bind(v);
     }
     if let Some(v) = input.max_spaces {

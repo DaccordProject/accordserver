@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.2.6
+
+Boolean columns read from a hand-edited SQLite database no longer crash the
+server. `users.is_admin` set to the text `true` used to panic whenever that
+account signed in; text `1`/`true` (case-insensitive) now reads as true, and
+any other value reads as false with a warning. Use the number 1 when editing by
+hand, since some checks still compare numerically.
+
+Guest tokens are refused with 403 when creating a space, instead of failing the
+owner foreign key with a generic error.
+
+`docs/security-operations.md` now walks non-technical operators through becoming
+an administrator: why registration never grants it, creating your own space
+instead, `--bootstrap-admin` for the desktop app, Docker Compose and plain
+binaries, promoting an everyday account, and checks after editing the database
+by hand. The desktop app's Windows data folder is documented correctly as
+`%APPDATA%\daccord\Accord\data`.
+
+The Docker image and `scripts/setup-automod.sh` now fetch ONNX Runtime 1.22.0
+from Microsoft's official `Microsoft.ML.OnnxRuntime` NuGet package, pinned by
+SHA-256, because the GitHub release downloads are no longer available. The
+installed paths are unchanged.
+
+No migrations.
+
+## 0.2.5
+
+Private chats gain per-device encryption keys (encryption v2). Each device has
+its own keys, certified by a versioned account key; the existing identity becomes
+account version 1, so pins, fingerprints and history are unchanged. A new device
+registers as pending and is approved from an existing one after both compare a
+16-digit code; the approval delivers the account keyring sealed to the new
+device. Removing a device rotates the account key with forward and back
+signatures, re-certifies the remaining devices, deletes the removed device's
+sessions and closes its gateway connections. New endpoints live under
+`/users/@me/encryption`; the `encryption.device_pending` and
+`encryption.devices_update` gateway events use the `direct_messages` intent.
+v2 envelopes are signed by the sender device and carry its account version;
+v1 envelopes remain admissible, so older clients keep working.
+
+Member presence snapshots are now complete and privacy-filtered, and presence
+federates across servers.
+
+Adds SQLite migration 040 and PostgreSQL migration 025. Requires Daccord client
+0.2.28 for device approval and removal; older clients continue on v1. Federated
+peers should upgrade before users remove devices: older servers keep cached
+identities immutable and refuse an account after its key rotates. See
+`docs/private-chat-encryption.md`.
+
 ## 0.2.4
 
 Arcade now has one ordinary channel per space, with persisted ordering, category
