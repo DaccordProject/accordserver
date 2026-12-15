@@ -330,13 +330,8 @@ pub async fn create_message(
                 if embeds.is_empty() {
                     return;
                 }
-                let update = UpdateMessage {
-                    content: None,
-                    embeds: Some(embeds),
-                    title: None,
-                };
                 if let Ok(updated_msg) =
-                    db::messages::update_message(&db, &msg_id, &update, is_postgres).await
+                    db::messages::attach_link_previews(&db, &msg_id, embeds, is_postgres).await
                 {
                     let attachments = db::attachments::get_attachments_for_message(&db, &msg_id)
                         .await

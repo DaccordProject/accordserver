@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use sqlx::{AnyPool, Row};
 
 use crate::error::AppError;
+use crate::models::embed::Embed;
 use crate::models::message::{CreateMessage, MessageRow, UpdateMessage};
 use crate::snowflake;
 
@@ -453,11 +454,56 @@ pub async fn create_system_message_with_reply(
     get_message_row(pool, &id).await
 }
 
+enum EmbedSource {
+    ExplicitEdit,
+    LinkPreview,
+}
+
+/// Only the background unfurler may attach previews without marking an edit.
+/// Keep the same private-channel checks and transaction as explicit edits.
+pub async fn attach_link_previews(
+    pool: &AnyPool,
+    message_id: &str,
+    embeds: Vec<Embed>,
+    is_postgres: bool,
+) -> Result<MessageRow, AppError> {
+    let input = UpdateMessage {
+        content: None,
+        embeds: Some(embeds),
+        title: None,
+    };
+    apply_message_update(
+        pool,
+        message_id,
+        &input,
+        is_postgres,
+        EmbedSource::LinkPreview,
+    )
+    .await
+}
+
 pub async fn update_message(
     pool: &AnyPool,
     message_id: &str,
     input: &UpdateMessage,
     is_postgres: bool,
+) -> Result<MessageRow, AppError> {
+    apply_message_update(
+        pool,
+        message_id,
+        input,
+        is_postgres,
+        EmbedSource::ExplicitEdit,
+    )
+    .await
+}
+
+async fn apply_message_update(
+    pool: &AnyPool,
+    message_id: &str,
+    input: &UpdateMessage,
+    is_postgres: bool,
+    source: EmbedSource,
 ) -> Result<MessageRow, AppError> {
     let existing = get_message_row(pool, message_id).await?;
     let channel = super::channels::get_channel_row(pool, &existing.channel_id).await?;
@@ -511,9 +557,14 @@ pub async fn update_message(
     }
     if let Some(ref embeds) = input.embeds {
         let embeds_json = serde_json::to_string(embeds).unwrap();
-        let sql = format!(
-            "UPDATE messages SET embeds = ?, edited_at = {now_fn}, updated_at = {now_fn} WHERE id = ?"
-        );
+        let sql = match source {
+            EmbedSource::ExplicitEdit => format!(
+                "UPDATE messages SET embeds = ?, edited_at = {now_fn}, updated_at = {now_fn} WHERE id = ?"
+            ),
+            EmbedSource::LinkPreview => format!(
+                "UPDATE messages SET embeds = ?, updated_at = {now_fn} WHERE id = ?"
+            ),
+        };
         let sql = super::q(&sql);
         sqlx::query(&sql)
             .bind(&embeds_json)
