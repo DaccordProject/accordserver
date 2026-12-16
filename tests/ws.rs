@@ -1282,6 +1282,112 @@ async fn test_ws_space_joined_mid_session_receives_events() {
     assert_eq!(message["data"]["content"], "after the join");
 }
 
+/// Creating a space while connected subscribes the creator's open sessions to
+/// it via a targeted `member.join`, without leaking the event to other users.
+#[tokio::test]
+async fn test_ws_space_created_mid_session_receives_events() {
+    let (server, ws_url) = spawn_test_server().await;
+    let alice = server.create_user_with_token("alice").await;
+    let bob = server.create_user_with_token("bob").await;
+
+    let (mut ws_alice, _) = connect_with(
+        &ws_url,
+        &alice.gateway_token(),
+        &["messages", "message_content", "members"],
+        None,
+    )
+    .await;
+    let (mut ws_bob, _) = connect_with(
+        &ws_url,
+        &bob.gateway_token(),
+        &["messages", "message_content", "members"],
+        None,
+    )
+    .await;
+
+    let app = server.router();
+    let req = authenticated_json_request(
+        Method::POST,
+        "/api/v1/spaces",
+        &alice.auth_header(),
+        &serde_json::json!({ "name": "Fresh" }),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let space: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let space_id = space["data"]["id"].as_str().unwrap().to_string();
+
+    // Alice's open session must receive her own member.join for the new space.
+    let (found, others) = recv_event_type(&mut ws_alice, "member.join", 5).await;
+    let join = found.unwrap_or_else(|| panic!("alice's own member.join; got {others:?}"));
+    assert_eq!(join["data"]["space_id"], space_id);
+    assert_eq!(join["data"]["user"]["id"], alice.user.id);
+
+    let channel_id = server.create_channel(&space_id, "general").await;
+    post_message(&server, &alice, &channel_id, "in my new space").await;
+
+    let (found, others) = recv_event_type(&mut ws_alice, "message.create", 6).await;
+    let message = found.unwrap_or_else(|| panic!("message in the new space; got {others:?}"));
+    assert_eq!(message["data"]["content"], "in my new space");
+
+    // Bob is not a member and must not receive Alice's member.join or message.
+    let leaked = tokio::time::timeout(std::time::Duration::from_millis(250), ws_bob.next()).await;
+    assert!(
+        leaked.is_err(),
+        "non-member bob should not receive events for alice's new space; got {leaked:?}"
+    );
+}
+
+/// Creating a space without the `members` intent still refreshes the session's
+/// space set for routing, while withholding the `member.join` payload itself.
+#[tokio::test]
+async fn test_ws_mid_session_create_refreshes_without_members_intent() {
+    let (server, ws_url) = spawn_test_server().await;
+    let alice = server.create_user_with_token("alice").await;
+
+    // No "members" intent.
+    let (mut ws_alice, _) = connect_with(
+        &ws_url,
+        &alice.gateway_token(),
+        &["messages", "message_content"],
+        None,
+    )
+    .await;
+
+    let app = server.router();
+    let req = authenticated_json_request(
+        Method::POST,
+        "/api/v1/spaces",
+        &alice.auth_header(),
+        &serde_json::json!({ "name": "Quiet" }),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let space: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let space_id = space["data"]["id"].as_str().unwrap().to_string();
+    let channel_id = server.create_channel(&space_id, "general").await;
+
+    post_message(&server, &alice, &channel_id, "routed without members").await;
+
+    let (found, others) = recv_event_type(&mut ws_alice, "message.create", 6).await;
+    let message = found.unwrap_or_else(|| panic!("message in the new space; got {others:?}"));
+    assert_eq!(message["data"]["content"], "routed without members");
+    assert!(
+        !others.iter().any(|e| e["type"] == "member.join"),
+        "member.join needs the members intent"
+    );
+}
+
 /// The refresh is about routing, not subscription: a client that didn't ask
 /// for the `members` intent still has its membership updated, it just doesn't
 /// see the `member.join` itself.
@@ -1738,4 +1844,80 @@ async fn live_invisible_preserves_self_choice_and_masks_other_sessions() {
     let other = other.expect("other sessions should see Offline");
     assert_eq!(other["data"]["status"], "offline");
     assert_eq!(other["data"]["activities"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn pin_message_broadcasts_pin_system_message_once() {
+    let (server, ws_url) = spawn_test_server().await;
+    let alice = server.create_user_with_token("alice").await;
+    let bob = server.create_user_with_token("bob").await;
+    let space_id = server.create_space(&alice.user.id, "Pin Broadcast").await;
+    server.add_member(&space_id, &bob.user.id).await;
+    let channel_id = server.create_channel(&space_id, "general").await;
+
+    let (mut bob_ws, _) = connect_with(&ws_url, &bob.gateway_token(), &["messages"], None).await;
+
+    let create_resp = server
+        .router()
+        .oneshot(authenticated_json_request(
+            Method::POST,
+            &format!("/api/v1/channels/{channel_id}/messages"),
+            &alice.auth_header(),
+            &serde_json::json!({ "content": "pin me" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let create_body = common::parse_body(create_resp).await;
+    let msg_id = create_body["data"]["id"].as_str().unwrap().to_string();
+
+    let (created_evt, others) = recv_event_type(&mut bob_ws, "message.create", 3).await;
+    let created_evt =
+        created_evt.unwrap_or_else(|| panic!("expected original message.create, got {others:?}"));
+    assert_eq!(created_evt["data"]["id"], msg_id);
+
+    // Pinning the message broadcasts a "pin" system message via message.create.
+    let pin_resp = server
+        .router()
+        .oneshot(common::authenticated_request(
+            Method::PUT,
+            &format!("/api/v1/channels/{channel_id}/pins/{msg_id}"),
+            &alice.auth_header(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pin_resp.status(), StatusCode::OK);
+
+    let (pin_evt, others) = recv_event_type(&mut bob_ws, "message.create", 3).await;
+    let pin_evt =
+        pin_evt.unwrap_or_else(|| panic!("expected pin message.create event, got {others:?}"));
+    assert_eq!(pin_evt["data"]["type"], "pin");
+    assert_eq!(pin_evt["data"]["author_id"], alice.user.id);
+    assert_eq!(pin_evt["data"]["reply_to"], msg_id);
+    assert_eq!(pin_evt["data"]["channel_id"], channel_id);
+    assert_eq!(pin_evt["data"]["space_id"], space_id);
+    assert_eq!(
+        pin_evt["data"]["content"],
+        "pinned a message to this channel."
+    );
+
+    // Re-pinning the same message must NOT broadcast a duplicate message.create.
+    let repin_resp = server
+        .router()
+        .oneshot(common::authenticated_request(
+            Method::PUT,
+            &format!("/api/v1/channels/{channel_id}/pins/{msg_id}"),
+            &alice.auth_header(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(repin_resp.status(), StatusCode::OK);
+
+    let extra = tokio::time::timeout(std::time::Duration::from_millis(500), bob_ws.next()).await;
+    assert!(
+        extra.is_err(),
+        "re-pinning an already-pinned message must not broadcast a duplicate gateway event, got {extra:?}"
+    );
+
+    bob_ws.close(None).await.unwrap();
 }

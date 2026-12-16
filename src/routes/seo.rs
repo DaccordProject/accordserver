@@ -76,7 +76,10 @@ fn oembed_link(base: &str, page_url: &str) -> String {
 
 /// Channel types that are never exposed as public crawlable pages.
 fn is_hidden_channel_type(t: &str) -> bool {
-    matches!(t, "category" | "dm" | "group_dm" | "voice" | "arcade")
+    matches!(
+        t,
+        "category" | "dm" | "group_dm" | "voice" | "stage" | "arcade"
+    )
 }
 
 /// Percent-encode a single URL path segment (RFC 3986 unreserved set kept).
@@ -1422,7 +1425,7 @@ mod tests {
 
     #[test]
     fn hidden_channel_types_are_excluded() {
-        for t in ["category", "dm", "group_dm", "voice"] {
+        for t in ["category", "dm", "group_dm", "voice", "stage"] {
             assert!(is_hidden_channel_type(t), "{t} should be hidden");
         }
         for t in ["text", "forum"] {

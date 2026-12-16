@@ -123,6 +123,215 @@ pub async fn save_base64_image(
     Ok((relative_url, content_type, size, is_animated))
 }
 
+fn is_safe_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.contains('/')
+        && !segment.contains('\\')
+        && !segment.contains('\0')
+        && segment != "."
+        && segment != ".."
+        && Path::new(segment)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn payload_too_large_image(max_size: usize) -> AppError {
+    if max_size >= 1024 * 1024 {
+        AppError::PayloadTooLarge(format!(
+            "image exceeds maximum size of {} MB",
+            max_size / (1024 * 1024)
+        ))
+    } else if max_size >= 1024 {
+        AppError::PayloadTooLarge(format!(
+            "image exceeds maximum size of {} KB",
+            max_size / 1024
+        ))
+    } else {
+        AppError::PayloadTooLarge(format!("image exceeds maximum size of {max_size} bytes"))
+    }
+}
+
+/// Sniff image format from raw magic bytes (PNG, GIF, WebP only).
+/// Never trusts a client-supplied Content-Type or data-URI MIME prefix.
+/// Returns `(canonical_mime, format_extension)`.
+pub fn sniff_sticker_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    // PNG: 8-byte signature followed by IHDR chunk (length + "IHDR" at offset 12..16)
+    if bytes.len() >= 24
+        && bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        && &bytes[12..16] == b"IHDR"
+    {
+        return Some(("image/png", "png"));
+    }
+    // GIF: GIF87a or GIF89a header + 7-byte logical screen descriptor
+    if bytes.len() >= 13 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some(("image/gif", "gif"));
+    }
+    // WebP: RIFF container ("RIFF" + 4-byte size + "WEBP" + VP8/VP8L/VP8X chunk)
+    if bytes.len() >= 16
+        && &bytes[0..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+        && matches!(&bytes[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+    {
+        return Some(("image/webp", "webp"));
+    }
+    None
+}
+
+/// Parse and strictly validate a sticker `data:<mime>;base64,<data>` URI:
+/// checks declared MIME allowlist, size limit, non-empty payload, and magic-byte
+/// signature matching the declared MIME type.
+/// Returns `(decoded_bytes, canonical_mime, format_extension)`.
+pub fn validate_sticker_image_data_uri(
+    data: &str,
+    max_size: usize,
+) -> Result<(Vec<u8>, &'static str, &'static str), AppError> {
+    let rest = data
+        .strip_prefix("data:")
+        .ok_or_else(|| AppError::BadRequest("image must be a data URI".to_string()))?;
+    let (declared_mime, b64) = rest
+        .split_once(";base64,")
+        .ok_or_else(|| AppError::BadRequest("image must be a base64 data URI".to_string()))?;
+
+    if !ALLOWED_IMAGE_TYPES.contains(&declared_mime) {
+        return Err(AppError::BadRequest(format!(
+            "unsupported image type: {declared_mime}. allowed: png, gif, webp"
+        )));
+    }
+
+    let encoded_len = b64
+        .bytes()
+        .filter(|&b| b != b'=' && b != b'\n' && b != b'\r' && b != b' ')
+        .count();
+    if (encoded_len / 4).saturating_mul(3) > max_size {
+        return Err(payload_too_large_image(max_size));
+    }
+
+    let bytes = base64_decode(b64)?;
+    if bytes.is_empty() {
+        return Err(AppError::BadRequest(
+            "sticker image must not be empty".to_string(),
+        ));
+    }
+    if bytes.len() > max_size {
+        return Err(payload_too_large_image(max_size));
+    }
+
+    let Some((detected_mime, format)) = sniff_sticker_image(&bytes) else {
+        return Err(AppError::BadRequest(
+            "invalid sticker image: content must be a valid PNG, GIF, or WebP".to_string(),
+        ));
+    };
+    if declared_mime != detected_mime {
+        return Err(AppError::BadRequest(format!(
+            "sticker image content ({detected_mime}) does not match declared type ({declared_mime})"
+        )));
+    }
+
+    Ok((bytes, detected_mime, format))
+}
+
+/// Save a base64-encoded sticker image to disk after magic-byte validation and
+/// automod/upload-budget admission.
+/// Returns `(relative_url, format, file_size)`.
+pub async fn save_base64_sticker(
+    state: &AppState,
+    uploader: &str,
+    space_id: &str,
+    sticker_id: &str,
+    data: &str,
+    max_size: usize,
+) -> Result<(String, &'static str, usize), AppError> {
+    if !is_safe_path_segment(space_id) || !is_safe_path_segment(sticker_id) {
+        return Err(AppError::BadRequest("invalid storage identifier".into()));
+    }
+    let (bytes, _content_type, format) = validate_sticker_image_data_uri(data, max_size)?;
+    crate::automod::admit_direct_upload(state, uploader, Some(space_id), &bytes).await?;
+    let size = bytes.len();
+
+    let dir = state.storage_path.join("emojis").join(space_id);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to create sticker directory: {e}")))?;
+
+    let filename = format!("sticker-{sticker_id}.{format}");
+    let file_path = dir.join(&filename);
+    tokio::fs::write(&file_path, &bytes)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to write sticker file: {e}")))?;
+
+    let relative_url = format!("/cdn/emojis/{space_id}/{filename}");
+    Ok((relative_url, format, size))
+}
+
+/// Delete a sticker image file scoped strictly to `/cdn/emojis/{space_id}/`.
+/// Rejects path traversal, symlinks, remote URLs, and paths outside the space's
+/// emoji/sticker directory.
+pub async fn delete_space_sticker_file(
+    storage_path: &Path,
+    space_id: &str,
+    relative_path: &str,
+) -> Result<(), AppError> {
+    if !is_safe_path_segment(space_id) {
+        return Err(AppError::BadRequest("invalid space identifier".into()));
+    }
+    let expected_prefix = format!("/cdn/emojis/{space_id}/");
+    let Some(filename) = relative_path.strip_prefix(&expected_prefix) else {
+        return Err(AppError::BadRequest("invalid sticker file path".into()));
+    };
+    if !is_safe_path_segment(filename) || !filename.starts_with("sticker-") {
+        return Err(AppError::BadRequest("invalid sticker file path".into()));
+    }
+
+    let space_dir = storage_path.join("emojis").join(space_id);
+    let file_path = space_dir.join(filename);
+
+    let meta = match tokio::fs::symlink_metadata(&file_path).await {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(AppError::Internal(format!(
+                "failed to inspect sticker file for deletion: {err}"
+            )))
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(AppError::BadRequest("invalid sticker file path".into()));
+    }
+
+    let canonical_storage = tokio::fs::canonicalize(storage_path)
+        .await
+        .map_err(|err| AppError::Internal(format!("failed to inspect storage: {err}")))?;
+    let canonical_dir = match tokio::fs::canonicalize(&space_dir).await {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(AppError::Internal(format!(
+                "failed to inspect sticker directory: {err}"
+            )))
+        }
+    };
+    let canonical_file = match tokio::fs::canonicalize(&file_path).await {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(AppError::Internal(format!(
+                "failed to inspect sticker file for deletion: {err}"
+            )))
+        }
+    };
+    if !canonical_dir.starts_with(&canonical_storage) || !canonical_file.starts_with(&canonical_dir)
+    {
+        return Err(AppError::BadRequest("invalid sticker file path".into()));
+    }
+    match tokio::fs::remove_file(canonical_file).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AppError::Internal(format!(
+            "failed to delete sticker file: {err}"
+        ))),
+    }
+}
+
 /// Save a base64-encoded audio file to disk. See [`save_base64_image`] for
 /// the admission rules. Returns `(relative_url, content_type, file_size)`.
 pub async fn save_base64_audio(
@@ -612,4 +821,137 @@ pub async fn hash_local_attachment(storage_path: &Path, url: &str) -> Result<Str
         digest.update(&buffer[..read]);
     }
     Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    fn sample_png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ]
+    }
+
+    fn sample_gif() -> Vec<u8> {
+        let mut b = b"GIF89a".to_vec();
+        b.extend_from_slice(&[0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3B]);
+        b
+    }
+
+    fn sample_webp() -> Vec<u8> {
+        let mut b = b"RIFF".to_vec();
+        b.extend_from_slice(&[0x12, 0x00, 0x00, 0x00]);
+        b.extend_from_slice(b"WEBP");
+        b.extend_from_slice(b"VP8L");
+        b.extend_from_slice(&[0x06, 0x00, 0x00, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        b
+    }
+
+    #[test]
+    fn sniffs_only_valid_sticker_magic_bytes() {
+        assert_eq!(
+            sniff_sticker_image(&sample_png()),
+            Some(("image/png", "png"))
+        );
+        assert_eq!(
+            sniff_sticker_image(&sample_gif()),
+            Some(("image/gif", "gif"))
+        );
+        assert_eq!(
+            sniff_sticker_image(&sample_webp()),
+            Some(("image/webp", "webp"))
+        );
+        assert_eq!(sniff_sticker_image(b"<svg></svg>"), None);
+        assert_eq!(
+            sniff_sticker_image(b"<html><script>alert(1)</script></html>"),
+            None
+        );
+        assert_eq!(
+            sniff_sticker_image(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]),
+            None
+        );
+        assert_eq!(sniff_sticker_image(&[]), None);
+    }
+
+    #[test]
+    fn validates_sticker_data_uri_and_rejects_spoofed_mime() {
+        let encode = |mime: &str, bytes: &[u8]| {
+            format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        };
+        let png = encode("image/png", &sample_png());
+        let gif = encode("image/gif", &sample_gif());
+        let webp = encode("image/webp", &sample_webp());
+        let html_as_png = encode("image/png", b"<html><script>alert(1)</script></html>");
+        let gif_as_png = encode("image/png", &sample_gif());
+
+        assert!(validate_sticker_image_data_uri(&png, 1024).is_ok());
+        assert!(validate_sticker_image_data_uri(&gif, 1024).is_ok());
+        assert!(validate_sticker_image_data_uri(&webp, 1024).is_ok());
+        // Spoofed MIME: HTML pretending to be PNG
+        assert!(validate_sticker_image_data_uri(&html_as_png, 1024).is_err());
+        // Mismatched MIME: GIF bytes declared as PNG
+        assert!(validate_sticker_image_data_uri(&gif_as_png, 1024).is_err());
+        // Oversized payload
+        assert!(matches!(
+            validate_sticker_image_data_uri(&png, 16),
+            Err(AppError::PayloadTooLarge(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn delete_space_sticker_file_blocks_traversal_and_foreign_paths() {
+        let root = temp_storage_path();
+        let space_dir = root.join("emojis").join("space1");
+        let other_dir = root.join("emojis").join("space2");
+        tokio::fs::create_dir_all(&space_dir).await.unwrap();
+        tokio::fs::create_dir_all(&other_dir).await.unwrap();
+        let own_sticker = space_dir.join("sticker-123.png");
+        let other_sticker = other_dir.join("sticker-456.png");
+        let outside = root.parent().unwrap().join("outside.txt");
+        tokio::fs::write(&own_sticker, b"own").await.unwrap();
+        tokio::fs::write(&other_sticker, b"other").await.unwrap();
+        tokio::fs::write(&outside, b"secret").await.unwrap();
+
+        // Reject traversal, foreign space, non-sticker file, and remote URL
+        assert!(delete_space_sticker_file(
+            &root,
+            "space1",
+            "/cdn/emojis/space1/../../../outside.txt"
+        )
+        .await
+        .is_err());
+        assert!(
+            delete_space_sticker_file(&root, "space1", "/cdn/emojis/space2/sticker-456.png")
+                .await
+                .is_err()
+        );
+        assert!(
+            delete_space_sticker_file(&root, "space1", "/cdn/emojis/space1/emoji-123.png")
+                .await
+                .is_err()
+        );
+        assert!(
+            delete_space_sticker_file(&root, "space1", "https://example.com/sticker-123.png")
+                .await
+                .is_err()
+        );
+        assert!(outside.exists());
+        assert!(other_sticker.exists());
+
+        // Valid deletion removes only the target sticker
+        delete_space_sticker_file(&root, "space1", "/cdn/emojis/space1/sticker-123.png")
+            .await
+            .unwrap();
+        assert!(!own_sticker.exists());
+        assert!(other_sticker.exists());
+
+        let _ = tokio::fs::remove_dir_all(root.parent().unwrap()).await;
+    }
 }

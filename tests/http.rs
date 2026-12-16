@@ -2458,3 +2458,173 @@ async fn test_admin_report_queue_refuses_a_non_admin() {
     let response = server.router().oneshot(req).await.unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn test_pin_message_posts_system_message_and_repin_is_idempotent() {
+    let server = TestServer::new().await;
+    let alice = server.create_user_with_token("alice").await;
+    let bob = server.create_user_with_token("bob").await;
+    let space_id = server.create_space(&alice.user.id, "Pin Space").await;
+    server.add_member(&space_id, &bob.user.id).await;
+    let channel_id = server.create_channel(&space_id, "general").await;
+
+    // Bob posts a message; Alice (space owner / manage_messages) pins it.
+    let req = authenticated_json_request(
+        Method::POST,
+        &format!("/api/v1/channels/{channel_id}/messages"),
+        &bob.auth_header(),
+        &serde_json::json!({ "content": "important rule" }),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = parse_body(response).await;
+    let msg_id = body["data"]["id"].as_str().unwrap().to_string();
+
+    let req = authenticated_request(
+        Method::PUT,
+        &format!("/api/v1/channels/{channel_id}/pins/{msg_id}"),
+        &alice.auth_header(),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // A "pin" system message authored by Alice should reference the pinned message.
+    let req = authenticated_request(
+        Method::GET,
+        &format!("/api/v1/channels/{channel_id}/messages"),
+        &alice.auth_header(),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = parse_body(response).await;
+    let msgs = body["data"].as_array().unwrap();
+    let pin_msgs: Vec<_> = msgs.iter().filter(|m| m["type"] == "pin").collect();
+    assert_eq!(pin_msgs.len(), 1);
+    assert_eq!(pin_msgs[0]["author_id"], alice.user.id);
+    assert_eq!(pin_msgs[0]["reply_to"], msg_id);
+    assert_eq!(pin_msgs[0]["content"], "pinned a message to this channel.");
+    assert_eq!(pin_msgs[0]["channel_id"], channel_id);
+    assert_eq!(pin_msgs[0]["space_id"], space_id);
+
+    // Re-pinning the already-pinned message must NOT post a duplicate system message.
+    let req = authenticated_request(
+        Method::PUT,
+        &format!("/api/v1/channels/{channel_id}/pins/{msg_id}"),
+        &alice.auth_header(),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let req = authenticated_request(
+        Method::GET,
+        &format!("/api/v1/channels/{channel_id}/messages"),
+        &alice.auth_header(),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = parse_body(response).await;
+    let msgs = body["data"].as_array().unwrap();
+    let pin_msgs: Vec<_> = msgs.iter().filter(|m| m["type"] == "pin").collect();
+    assert_eq!(
+        pin_msgs.len(),
+        1,
+        "re-pinning an already-pinned message must not duplicate the pin system message"
+    );
+
+    // Unpinning and pinning again posts a new pin system message once per pin.
+    let req = authenticated_request(
+        Method::DELETE,
+        &format!("/api/v1/channels/{channel_id}/pins/{msg_id}"),
+        &alice.auth_header(),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let req = authenticated_request(
+        Method::PUT,
+        &format!("/api/v1/channels/{channel_id}/pins/{msg_id}"),
+        &alice.auth_header(),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let req = authenticated_request(
+        Method::GET,
+        &format!("/api/v1/channels/{channel_id}/messages"),
+        &alice.auth_header(),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = parse_body(response).await;
+    let msgs = body["data"].as_array().unwrap();
+    let pin_msgs: Vec<_> = msgs.iter().filter(|m| m["type"] == "pin").collect();
+    assert_eq!(pin_msgs.len(), 2);
+}
+
+#[tokio::test]
+async fn test_pin_dm_message_does_not_post_system_message() {
+    let server = TestServer::new().await;
+    let alice = server.create_user_with_token("alice").await;
+    let bob = server.create_user_with_token("bob").await;
+    let dm_id = server.create_dm(&alice.user.id, &bob.user.id).await;
+
+    let dm_msg_id = accordserver::snowflake::generate();
+    sqlx::query(&accordserver::db::q(
+        "INSERT INTO messages (id, channel_id, author_id, content) VALUES (?, ?, ?, ?)",
+    ))
+    .bind(&dm_msg_id)
+    .bind(&dm_id)
+    .bind(&alice.user.id)
+    .bind("dm-message-for-pin-test")
+    .execute(server.pool())
+    .await
+    .unwrap();
+
+    let req = authenticated_request(
+        Method::PUT,
+        &format!("/api/v1/channels/{dm_id}/pins/{dm_msg_id}"),
+        &alice.auth_header(),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let msgs = accordserver::db::messages::list_messages(server.pool(), &dm_id, None, 50, None)
+        .await
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].pinned);
+    assert_ne!(msgs[0].message_type, "pin");
+}
+
+#[tokio::test]
+async fn test_pin_message_from_other_channel_returns_404() {
+    let server = TestServer::new().await;
+    let alice = server.create_user_with_token("alice").await;
+    let space_id = server.create_space(&alice.user.id, "Space").await;
+    let channel_a = server.create_channel(&space_id, "channel-a").await;
+    let channel_b = server.create_channel(&space_id, "channel-b").await;
+
+    let req = authenticated_json_request(
+        Method::POST,
+        &format!("/api/v1/channels/{channel_b}/messages"),
+        &alice.auth_header(),
+        &serde_json::json!({ "content": "in channel b" }),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = parse_body(response).await;
+    let msg_b_id = body["data"]["id"].as_str().unwrap().to_string();
+
+    let req = authenticated_request(
+        Method::PUT,
+        &format!("/api/v1/channels/{channel_a}/pins/{msg_b_id}"),
+        &alice.auth_header(),
+    );
+    let response = server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let msg_b = accordserver::db::messages::get_message_row(server.pool(), &msg_b_id)
+        .await
+        .unwrap();
+    assert!(!msg_b.pinned);
+}

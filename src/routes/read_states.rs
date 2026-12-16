@@ -14,6 +14,9 @@ pub async fn get_unread_channels(
     state: State<AppState>,
     auth: AuthUser,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    if auth.is_guest {
+        return Ok(Json(serde_json::json!({ "data": [] })));
+    }
     let unreads = db::read_states::get_unread_channels(&state.db, &auth.user_id).await?;
     let data: Vec<serde_json::Value> = unreads
         .into_iter()
@@ -33,26 +36,55 @@ pub async fn get_unread_channels(
 #[derive(Deserialize)]
 pub struct AckChannelBody {
     pub message_id: String,
+    /// "Mark unread": set the read position to exactly `message_id`, even
+    /// backwards. Without it the position only ever moves forward.
+    #[serde(default)]
+    pub manual: Option<bool>,
 }
 
 /// POST /channels/{channel_id}/ack
-/// Mark a channel as read up to the given message ID.
+/// Mark a channel as read up to the given message ID, or rewind the read
+/// position when `manual` is true ("mark unread").
 pub async fn ack_channel(
     state: State<AppState>,
     Path(channel_id): Path<String>,
     auth: AuthUser,
     Json(input): Json<AckChannelBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    if auth.is_guest {
+        return Err(AppError::Forbidden(
+            "guests cannot update read states".into(),
+        ));
+    }
+    if input.message_id.is_empty()
+        || input.message_id.len() > 128
+        || input.message_id.chars().any(|c| c.is_whitespace())
+    {
+        return Err(AppError::BadRequest("invalid message_id".into()));
+    }
+
     require_channel_membership(&state.db, &channel_id, &auth.user_id).await?;
 
-    db::read_states::ack_channel(
-        &state.db,
-        &auth.user_id,
-        &channel_id,
-        &input.message_id,
-        state.db_is_postgres,
-    )
-    .await?;
+    let manual = input.manual.unwrap_or(false);
+    if manual {
+        db::read_states::set_read_position(
+            &state.db,
+            &auth.user_id,
+            &channel_id,
+            &input.message_id,
+            state.db_is_postgres,
+        )
+        .await?;
+    } else {
+        db::read_states::ack_channel(
+            &state.db,
+            &auth.user_id,
+            &channel_id,
+            &input.message_id,
+            state.db_is_postgres,
+        )
+        .await?;
+    }
 
     // Sync the new read position to the user's *other* sessions (multi-device:
     // reading on your phone clears the badge on desktop). Targeted at the acking
@@ -65,6 +97,7 @@ pub async fn ack_channel(
                 "channel_id": channel_id,
                 "last_read_message_id": input.message_id,
                 "mention_count": 0,
+                "manual": manual,
             }
         });
         let _ = dispatcher.send(crate::gateway::events::GatewayBroadcast {

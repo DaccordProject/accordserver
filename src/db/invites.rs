@@ -195,6 +195,84 @@ pub async fn delete_invite(pool: &AnyPool, code: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+fn current_utc_timestamp() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string()
+}
+
+/// Returns `true` if the invite has not expired and has remaining uses.
+pub fn is_invite_redeemable(invite: &Invite, now: &str) -> bool {
+    let not_expired = invite.expires_at.as_deref().is_none_or(|exp| exp > now);
+    let has_uses = match invite.max_uses {
+        None | Some(0) => true,
+        Some(max) => invite.uses < max,
+    };
+    not_expired && has_uses
+}
+
+/// Cheap pre-hash check whether an invite exists and is currently redeemable.
+/// Never increments uses or mutates state; authoritative claiming happens
+/// atomically in [`claim_invite_in_tx`].
+pub async fn check_invite_redeemable(pool: &AnyPool, code: &str) -> Result<bool, AppError> {
+    let row = sqlx::query(&super::q(&format!("{SELECT_INVITES} WHERE code = ?")))
+        .bind(code)
+        .fetch_optional(pool)
+        .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let invite = row_to_invite(row);
+    Ok(is_invite_redeemable(&invite, &current_utc_timestamp()))
+}
+
+/// Atomically claim an invite and add `user_id` to its space inside an existing
+/// transaction. Returns `Ok(Some(invite))` with updated `uses` when claimed, or
+/// `Ok(None)` if the invite is missing, expired, or exhausted (so the caller can
+/// decide whether to roll back or continue).
+pub async fn claim_invite_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    code: &str,
+    user_id: &str,
+) -> Result<Option<Invite>, AppError> {
+    // A write first locks this invite on PostgreSQL and avoids SQLite snapshot upgrades.
+    let locked = sqlx::query(&super::q("UPDATE invites SET uses = uses WHERE code = ?"))
+        .bind(code)
+        .execute(&mut **tx)
+        .await?;
+    if locked.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let row = sqlx::query(&super::q(&format!("{SELECT_INVITES} WHERE code = ?")))
+        .bind(code)
+        .fetch_one(&mut **tx)
+        .await?;
+    let mut invite = row_to_invite(row);
+
+    let now = current_utc_timestamp();
+    let result = sqlx::query(&super::q(
+        "UPDATE invites SET uses = uses + 1 WHERE code = ? AND (max_uses IS NULL OR max_uses = 0 OR uses < max_uses) AND (expires_at IS NULL OR expires_at > ?)",
+    ))
+    .bind(code)
+    .bind(&now)
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
+
+    sqlx::query(&super::q(
+        "INSERT INTO members (space_id, user_id) VALUES (?, ?) ON CONFLICT (user_id, space_id) DO NOTHING",
+    ))
+    .bind(&invite.space_id)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+
+    invite.uses += 1;
+    Ok(Some(invite))
+}
+
 /// Serialize finite-invite claims and commit membership and use count together.
 pub async fn accept_invite(
     pool: &AnyPool,
@@ -236,9 +314,7 @@ pub async fn accept_invite(
         tx.commit().await?;
         return Ok((invite, false));
     }
-    let now = chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S+00:00")
-        .to_string();
+    let now = current_utc_timestamp();
     let result = sqlx::query(&super::q("UPDATE invites SET uses = uses + 1 WHERE code = ? AND (max_uses IS NULL OR max_uses = 0 OR uses < max_uses) AND (expires_at IS NULL OR expires_at > ?)"))
         .bind(code).bind(&now).execute(&mut *tx).await?;
     if result.rows_affected() == 0 {

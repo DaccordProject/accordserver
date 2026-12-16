@@ -164,6 +164,10 @@ const TABLES: &[TableDef] = &[
         ],
     },
     TableDef {
+        name: "super_reactions",
+        columns: &["message_id", "user_id", "emoji_name", "created_at"],
+    },
+    TableDef {
         name: "bans",
         columns: &["user_id", "space_id", "reason", "banned_by", "created_at"],
     },
@@ -368,6 +372,23 @@ const TABLES: &[TableDef] = &[
             "banned_by",
             "created_at",
         ],
+    },
+    TableDef {
+        name: "webhooks",
+        columns: &[
+            "id",
+            "space_id",
+            "channel_id",
+            "user_id",
+            "creator_id",
+            "name",
+            "token",
+            "created_at",
+        ],
+    },
+    TableDef {
+        name: "webhook_messages",
+        columns: &["message_id", "webhook_id", "username"],
     },
 ];
 

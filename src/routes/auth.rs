@@ -65,6 +65,8 @@ pub struct RegisterRequest {
     /// Opaque per-server device fingerprint (64 lowercase hex). Optional.
     #[serde(default)]
     pub device_fingerprint: Option<String>,
+    #[serde(default)]
+    pub invite_code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -455,8 +457,15 @@ pub async fn register(
     )
     .await?;
 
-    // Check registration policy
-    let policy = &state.settings.load().registration_policy;
+    // Check registration policy before validating username availability or
+    // running Argon2id hashing (DoS protection and no username enumeration).
+    let policy = state.settings.load().registration_policy.clone();
+    let invite_code = input
+        .invite_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     match policy.as_str() {
         "closed" => {
             return Err(AppError::Forbidden(
@@ -464,9 +473,16 @@ pub async fn register(
             ));
         }
         "invite_only" => {
-            return Err(AppError::Forbidden(
-                "registration requires an invitation".to_string(),
-            ));
+            let Some(code) = invite_code else {
+                return Err(AppError::Forbidden(
+                    "registration requires an invitation".to_string(),
+                ));
+            };
+            if !db::invites::check_invite_redeemable(&state.db, code).await? {
+                return Err(AppError::Forbidden(
+                    "invalid or expired invitation".to_string(),
+                ));
+            }
         }
         _ => {} // "open" or any other value allows registration
     }
@@ -522,7 +538,7 @@ pub async fn register(
         .map_err(|e| AppError::Internal(format!("password hashing failed: {e}")))?
         .to_string();
 
-    // Create user
+    // Create user (and atomically claim the invite, if any) in one transaction.
     let id = snowflake::generate();
     let display_name = input.display_name.as_deref().unwrap_or(username);
 
@@ -530,6 +546,7 @@ pub async fn register(
     // Administrators are provisioned locally with --bootstrap-admin.
     let is_admin = false;
 
+    let mut tx = state.db.begin().await.map_err(AppError::from)?;
     sqlx::query(
         &crate::db::q("INSERT INTO users (id, username, display_name, password_hash, is_admin) VALUES (?, ?, ?, ?, ?)"),
     )
@@ -538,36 +555,75 @@ pub async fn register(
     .bind(display_name)
     .bind(&password_hash)
     .bind(is_admin)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(AppError::from)?;
+
+    let mut redeemed_invite = None;
+    if let Some(code) = invite_code {
+        match db::invites::claim_invite_in_tx(&mut tx, code, &id).await? {
+            Some(invite) => {
+                redeemed_invite = Some(invite);
+            }
+            None => {
+                if policy == "invite_only" {
+                    tx.rollback().await.map_err(AppError::from)?;
+                    return Err(AppError::Forbidden(
+                        "invalid or expired invitation".to_string(),
+                    ));
+                }
+                tracing::warn!(
+                    "registration invite {} could not be redeemed for user {}; continuing under open policy",
+                    code,
+                    id
+                );
+            }
+        }
+    }
+
+    tx.commit().await.map_err(AppError::from)?;
 
     let user = db::users::get_user(&state.db, &id).await?;
     record_device(&state, &id, device).await;
 
-    // Auto-join the default space (first space created on the server)
-    let default_space: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM spaces ORDER BY created_at ASC LIMIT 1")
-            .fetch_optional(&state.db)
-            .await
-            .map_err(AppError::from)?;
-    if let Some((space_id,)) = default_space {
-        match db::members::add_member(&state.db, &space_id, &id, state.db_is_postgres).await {
-            Ok((_member, newly_added)) => {
-                tracing::info!("auto-joined user {} to default space {}", id, space_id);
-                if newly_added {
-                    // Post a system message in the welcome/system channel (if configured)
-                    super::system_messages::broadcast_member_join_message(&state, &space_id, &id)
+    if let Some(ref invite) = redeemed_invite {
+        if let Err(e) = super::invites::broadcast_invite_join(&state, invite, &id).await {
+            tracing::error!(
+                "failed to broadcast invite join for user {} in space {}: {:?}",
+                id,
+                invite.space_id,
+                e
+            );
+        }
+    } else {
+        // Auto-join the default space (first space created on the server) only
+        // when no invite was redeemed, so private-space invites never leak the
+        // default space to external invitees.
+        let default_space: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM spaces ORDER BY created_at ASC LIMIT 1")
+                .fetch_optional(&state.db)
+                .await
+                .map_err(AppError::from)?;
+        if let Some((space_id,)) = default_space {
+            match db::members::add_member(&state.db, &space_id, &id, state.db_is_postgres).await {
+                Ok((_member, newly_added)) => {
+                    tracing::info!("auto-joined user {} to default space {}", id, space_id);
+                    if newly_added {
+                        // Post a system message in the welcome/system channel (if configured)
+                        super::system_messages::broadcast_member_join_message(
+                            &state, &space_id, &id,
+                        )
                         .await;
+                    }
                 }
-            }
-            Err(e) => {
-                tracing::error!(
-                    "failed to auto-join user {} to default space {}: {:?}",
-                    id,
-                    space_id,
-                    e
-                );
+                Err(e) => {
+                    tracing::error!(
+                        "failed to auto-join user {} to default space {}: {:?}",
+                        id,
+                        space_id,
+                        e
+                    );
+                }
             }
         }
     }

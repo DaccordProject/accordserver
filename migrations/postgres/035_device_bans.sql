@@ -1,4 +1,4 @@
--- PostgreSQL variant of migrations/040_device_bans.sql.
+-- PostgreSQL variant of migrations/050_device_bans.sql.
 -- Opaque per-server device fingerprints (64 lowercase hex chars, computed by
 -- the client) seen for each account, and instance-wide bans on them.
 CREATE TABLE IF NOT EXISTS user_devices (
