@@ -107,7 +107,7 @@ pub async fn upsert_relationship(
         "INSERT INTO relationships (user_id, target_user_id, type)
          VALUES (?, ?, ?)
          ON CONFLICT (user_id, target_user_id)
-         DO UPDATE SET type = excluded.type, created_at = created_at",
+         DO UPDATE SET type = excluded.type",
     ))
     .bind(user_id)
     .bind(target_id)
